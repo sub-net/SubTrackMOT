@@ -199,8 +199,12 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
     out_col_match: *mut i32,
     out_total_cost: *mut f64,
 ) -> i32 {
+    let Some(len) = rows.checked_mul(cols) else {
+        set_error("rows * cols overflow");
+        return SUB_TRACKMOT_ERR_ARG;
+    };
     if out_total_cost.is_null()
-        || (rows * cols > 0 && costs.is_null())
+        || (len > 0 && costs.is_null())
         || (rows > 0 && out_row_match.is_null())
         || (cols > 0 && out_col_match.is_null())
     {
@@ -208,9 +212,6 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
         return SUB_TRACKMOT_ERR_NULL;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let len = rows
-            .checked_mul(cols)
-            .ok_or(sub_trackmot_core::TrackError::LimitExceeded)?;
         let c_slice = if len == 0 {
             &[]
         } else {
