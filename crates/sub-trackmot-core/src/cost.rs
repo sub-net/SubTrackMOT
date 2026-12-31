@@ -52,27 +52,21 @@ impl Box2D {
         }
         let w = self.width();
         let h = self.height();
-        let area = w * h;
-        let (cx, cy) = self.center();
-        if !(w.is_finite() && h.is_finite() && area.is_finite() && cx.is_finite() && cy.is_finite())
+        let (cx, cy, s, r) = self.to_uysr();
+        if !(w.is_finite()
+            && h.is_finite()
+            && (w * h).is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && s.is_finite()
+            && r.is_finite()
+            && (s * r).is_finite()
+            && (s / r).is_finite())
         {
             return false;
         }
-        if w > 0.0 && h > 0.0 {
-            let ratio = w / h;
-            if !ratio.is_finite() || !(area * ratio).is_finite() || !(area / ratio).is_finite() {
-                return false;
-            }
-            let recon = Self::from_uysr(cx, cy, area, ratio);
-            if !(recon.x1.is_finite()
-                && recon.y1.is_finite()
-                && recon.x2.is_finite()
-                && recon.y2.is_finite())
-            {
-                return false;
-            }
-        }
-        true
+        let recon = Self::from_uysr(cx, cy, s, r);
+        recon.x1.is_finite() && recon.y1.is_finite() && recon.x2.is_finite() && recon.y2.is_finite()
     }
 
     /// Construct from `[cx, cy, area, aspect_ratio]`.
@@ -130,17 +124,98 @@ impl Box3D {
     }
 }
 
+#[inline]
+fn overlap_f32(a: Box2D, b: Box2D) -> (f32, f32, f32, f32) {
+    let iw = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0);
+    let ih = (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
+    let inter = iw * ih;
+    let area_a = a.area();
+    let area_b = b.area();
+    let union = (area_a - inter) + area_b;
+    (inter, union, area_a, area_b)
+}
+
+#[inline]
+fn enclosure_f32(a: Box2D, b: Box2D) -> (f32, f32) {
+    let cw = (a.x2.max(b.x2) - a.x1.min(b.x1)).max(0.0);
+    let ch = (a.y2.max(b.y2) - a.y1.min(b.y1)).max(0.0);
+    (cw * ch, cw * cw + ch * ch)
+}
+
+#[inline]
+fn rho2_f32(a: Box2D, b: Box2D) -> f32 {
+    let (ax, ay) = a.center();
+    let (bx, by) = b.center();
+    let dx = ax - bx;
+    let dy = ay - by;
+    dx * dx + dy * dy
+}
+
+#[inline]
+fn overlap_f64(a: Box2D, b: Box2D) -> (f64, f64, f64) {
+    let ax1 = a.x1 as f64;
+    let ay1 = a.y1 as f64;
+    let ax2 = a.x2 as f64;
+    let ay2 = a.y2 as f64;
+    let bx1 = b.x1 as f64;
+    let by1 = b.y1 as f64;
+    let bx2 = b.x2 as f64;
+    let by2 = b.y2 as f64;
+    let iw = (ax2.min(bx2) - ax1.max(bx1)).max(0.0);
+    let ih = (ay2.min(by2) - ay1.max(by1)).max(0.0);
+    let inter = iw * ih;
+    let area_a = (ax2 - ax1).max(0.0) * (ay2 - ay1).max(0.0);
+    let area_b = (bx2 - bx1).max(0.0) * (by2 - by1).max(0.0);
+    let union = (area_a - inter) + area_b;
+    let iou = if union <= 1e-12 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    };
+    (iou, union, inter)
+}
+
+#[inline]
+fn iou_f64(a: Box2D, b: Box2D) -> f32 {
+    overlap_f64(a, b).0 as f32
+}
+
+#[inline]
+fn giou_f64(a: Box2D, b: Box2D) -> f32 {
+    let (base, union, _) = overlap_f64(a, b);
+    let cw = ((a.x2 as f64).max(b.x2 as f64) - (a.x1 as f64).min(b.x1 as f64)).max(0.0);
+    let ch = ((a.y2 as f64).max(b.y2 as f64) - (a.y1 as f64).min(b.y1 as f64)).max(0.0);
+    let c_area = cw * ch;
+    if c_area <= 1e-12 {
+        base as f32
+    } else {
+        (base - (c_area - union) / c_area).clamp(-1.0, 1.0) as f32
+    }
+}
+
+#[inline]
+fn diou_f64(a: Box2D, b: Box2D) -> f32 {
+    let (base, _, _) = overlap_f64(a, b);
+    let dx = 0.5 * (a.x1 as f64 + a.x2 as f64) - 0.5 * (b.x1 as f64 + b.x2 as f64);
+    let dy = 0.5 * (a.y1 as f64 + a.y2 as f64) - 0.5 * (b.y1 as f64 + b.y2 as f64);
+    let rho2 = dx * dx + dy * dy;
+    let cw = ((a.x2 as f64).max(b.x2 as f64) - (a.x1 as f64).min(b.x1 as f64)).max(0.0);
+    let ch = ((a.y2 as f64).max(b.y2 as f64) - (a.y1 as f64).min(b.y1 as f64)).max(0.0);
+    let c2 = cw * cw + ch * ch;
+    if c2 <= 1e-12 {
+        base as f32
+    } else {
+        (base - rho2 / c2).clamp(-1.0, 1.0) as f32
+    }
+}
+
 /// Intersection-over-Union in `[0.0, 1.0]`.
 #[inline]
 pub fn iou(a: Box2D, b: Box2D) -> f32 {
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let iw = (ix2 - ix1).max(0.0);
-    let ih = (iy2 - iy1).max(0.0);
-    let inter = iw * ih;
-    let union = a.area() + b.area() - inter;
+    let (inter, union, _, _) = overlap_f32(a, b);
+    if !inter.is_finite() || !union.is_finite() {
+        return iou_f64(a, b);
+    }
     if union <= 1e-12 {
         0.0
     } else {
@@ -151,19 +226,17 @@ pub fn iou(a: Box2D, b: Box2D) -> f32 {
 /// Generalized IoU in `[-1.0, 1.0]`.
 #[inline]
 pub fn giou(a: Box2D, b: Box2D) -> f32 {
-    let base = iou(a, b);
-    let ix1 = a.x1.max(b.x1);
-    let iy1 = a.y1.max(b.y1);
-    let ix2 = a.x2.min(b.x2);
-    let iy2 = a.y2.min(b.y2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    let union = a.area() + b.area() - inter;
-    let cx1 = a.x1.min(b.x1);
-    let cy1 = a.y1.min(b.y1);
-    let cx2 = a.x2.max(b.x2);
-    let cy2 = a.y2.max(b.y2);
-    let c_area = (cx2 - cx1).max(0.0) * (cy2 - cy1).max(0.0);
-    if !c_area.is_finite() || c_area <= 1e-12 {
+    let (inter, union, _, _) = overlap_f32(a, b);
+    let (c_area, _) = enclosure_f32(a, b);
+    if !inter.is_finite() || !union.is_finite() || !c_area.is_finite() {
+        return giou_f64(a, b);
+    }
+    let base = if union <= 1e-12 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    };
+    if c_area <= 1e-12 {
         base
     } else {
         (base - (c_area - union) / c_area).clamp(-1.0, 1.0)
@@ -173,20 +246,18 @@ pub fn giou(a: Box2D, b: Box2D) -> f32 {
 /// Distance-IoU in `[-1.0, 1.0]`.
 #[inline]
 pub fn diou(a: Box2D, b: Box2D) -> f32 {
-    let base = iou(a, b);
-    let (ax, ay) = a.center();
-    let (bx, by) = b.center();
-    let dx = ax - bx;
-    let dy = ay - by;
-    let rho2 = dx * dx + dy * dy;
-    let cx1 = a.x1.min(b.x1);
-    let cy1 = a.y1.min(b.y1);
-    let cx2 = a.x2.max(b.x2);
-    let cy2 = a.y2.max(b.y2);
-    let cw = (cx2 - cx1).max(0.0);
-    let ch = (cy2 - cy1).max(0.0);
-    let c2 = cw * cw + ch * ch;
-    if !c2.is_finite() || !rho2.is_finite() || c2 <= 1e-12 {
+    let (inter, union, _, _) = overlap_f32(a, b);
+    let rho2 = rho2_f32(a, b);
+    let (_, c2) = enclosure_f32(a, b);
+    if !inter.is_finite() || !union.is_finite() || !rho2.is_finite() || !c2.is_finite() {
+        return diou_f64(a, b);
+    }
+    let base = if union <= 1e-12 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    };
+    if c2 <= 1e-12 {
         base
     } else {
         (base - rho2 / c2).clamp(-1.0, 1.0)

@@ -1,9 +1,9 @@
 use sub_trackmot_core::{
     compute_cost_matrix_into, compute_cost_matrix_mahalanobis_3d, compute_cost_matrix_scalar,
-    decode_stm1_frame, encode_stm1_frame, Box2D, Box3D, CostMetric, Detection, FixedTracker,
-    JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError, TrackSnapshot, TrackState,
-    TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_JV_ABS_COST, STM1_VERSION,
-    TRAILER_BYTES,
+    decode_stm1_frame, diou, encode_stm1_frame, giou, iou, Box2D, Box3D, CostMetric, Detection,
+    FixedTracker, JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError, TrackSnapshot,
+    TrackState, TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_JV_ABS_COST,
+    STM1_VERSION, TRAILER_BYTES,
 };
 
 fn empty_snap() -> TrackSnapshot {
@@ -332,8 +332,171 @@ fn extreme_aspect_ratio_boxes_are_rejected() {
 }
 
 #[test]
+fn zero_extent_extreme_aspect_boxes_are_rejected() {
+    let wide = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0e35,
+        y2: 0.0,
+    };
+    let tall = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 0.0,
+        y2: 1.0e35,
+    };
+    assert!(!wide.is_valid());
+    assert!(!tall.is_valid());
+
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 8];
+    let dets = [
+        Detection {
+            bbox: wide,
+            score: 0.9,
+            class_id: 0,
+        },
+        Detection {
+            bbox: tall,
+            score: 0.9,
+            class_id: 0,
+        },
+    ];
+    assert_eq!(tracker.update(&dets, false, &mut out), 0);
+    assert_eq!(tracker.active_tracks(&mut out), 0);
+}
+
+#[test]
+fn huge_square_self_iou_is_one_and_keeps_one_track() {
+    let huge = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.5e19,
+        y2: 1.5e19,
+    };
+    assert!(huge.is_valid());
+    assert_eq!(iou(huge, huge), 1.0);
+
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let det = [Detection {
+        bbox: huge,
+        score: 0.9,
+        class_id: 0,
+    }];
+    let mut out = [empty_snap(); 4];
+    assert_eq!(tracker.update(&det, false, &mut out), 1);
+    let id = out[0].track_id;
+    assert_eq!(tracker.update(&det, false, &mut out), 1);
+    assert_eq!(out[0].track_id, id);
+    assert_eq!(out[0].hits, 2);
+}
+
+fn scale_box(b: Box2D, s: f32) -> Box2D {
+    Box2D {
+        x1: b.x1 * s,
+        y1: b.y1 * s,
+        x2: b.x2 * s,
+        y2: b.y2 * s,
+    }
+}
+
+#[test]
+fn widely_separated_giou_diou_costs_match_rescaling() {
+    let track = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0e13,
+        y2: 1.0e13,
+    };
+    let far = Box2D {
+        x1: 2.0e19,
+        y1: 2.0e19,
+        x2: 2.0e19 + 1.0e13,
+        y2: 2.0e19 + 1.0e13,
+    };
+    assert!(track.is_valid());
+    assert!(far.is_valid());
+    let tracks = [track];
+    let dets = [far; 17];
+    let scale = 1.0e-16;
+    let tracks_s = [scale_box(track, scale)];
+    let dets_s = [scale_box(far, scale); 17];
+    for metric in [CostMetric::GIoU, CostMetric::DIoU] {
+        let mut simd = [0.0f64; 17];
+        let mut scalar = [0.0f64; 17];
+        let mut scaled = [0.0f64; 17];
+        compute_cost_matrix_into(&tracks, &dets, metric, &mut simd).unwrap();
+        compute_cost_matrix_scalar(&tracks, &dets, metric, &mut scalar).unwrap();
+        compute_cost_matrix_scalar(&tracks_s, &dets_s, metric, &mut scaled).unwrap();
+        for i in 0..17 {
+            assert!(
+                (simd[i] - 1.0).abs() < 1e-4,
+                "simd cost {} at lane {i} metric={metric:?} must be ~1.0, not 0.5",
+                simd[i]
+            );
+            assert!(
+                (scalar[i] - 1.0).abs() < 1e-4,
+                "scalar cost {} at lane {i} metric={metric:?} must be ~1.0, not 0.5",
+                scalar[i]
+            );
+            assert!(
+                (simd[i] - scaled[i]).abs() < 1e-4,
+                "simd {} vs rescaled {} at lane {i} metric={metric:?}",
+                simd[i],
+                scaled[i]
+            );
+            assert!(
+                (scalar[i] - scaled[i]).abs() < 1e-4,
+                "scalar {} vs rescaled {} at lane {i} metric={metric:?}",
+                scalar[i],
+                scaled[i]
+            );
+        }
+        assert_eq!(simd, scalar, "widely separated parity metric={metric:?}");
+    }
+
+    let g = giou(track, far);
+    let d = diou(track, far);
+    assert!((0.5 * (1.0 - g) - 1.0).abs() < 1e-4);
+    assert!((0.5 * (1.0 - d) - 1.0).abs() < 1e-4);
+
+    for metric in [CostMetric::GIoU, CostMetric::DIoU] {
+        let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+            cost_metric: metric,
+            min_init_hits: 1,
+            init_score_thresh: 0.1,
+            match_cost_thresh: 0.8,
+            ..TrackerConfig::default()
+        });
+        let mut out = [empty_snap(); 4];
+        let first = [Detection {
+            bbox: track,
+            score: 0.9,
+            class_id: 0,
+        }];
+        assert_eq!(tracker.update(&first, false, &mut out), 1);
+        let id = out[0].track_id;
+        let second = [Detection {
+            bbox: far,
+            score: 0.9,
+            class_id: 0,
+        }];
+        assert_eq!(tracker.update(&second, false, &mut out), 2);
+        assert!(out.iter().any(|s| s.track_id == id));
+    }
+}
+
+#[test]
 fn nostd_129_identical_frames_keep_track_count() {
-    let mut tracker = FixedTracker::<129, 129>::new(TrackerConfig {
+    let mut tracker = FixedTracker::<258, 258>::new(TrackerConfig {
         min_init_hits: 1,
         ..TrackerConfig::default()
     });
@@ -341,13 +504,22 @@ fn nostd_129_identical_frames_keep_track_count() {
     for (i, d) in dets.iter_mut().enumerate() {
         *d = det_at((i as f32) * 30.0, 0.9);
     }
-    let mut out = [empty_snap(); 129];
+    let mut out = [empty_snap(); 258];
     assert_eq!(tracker.update(&dets, false, &mut out), 129);
+    let mut ids = [0u64; 129];
+    for i in 0..129 {
+        ids[i] = out[i].track_id;
+        assert_eq!(out[i].hits, 1);
+    }
     assert_eq!(
         tracker.update(&dets, false, &mut out),
         129,
         "a second identical 129-object frame must not spawn duplicate tracks"
     );
+    for id in ids {
+        let snap = out.iter().find(|s| s.track_id == id).expect("preserved id");
+        assert_eq!(snap.hits, 2);
+    }
 }
 
 #[test]

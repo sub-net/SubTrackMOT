@@ -68,6 +68,34 @@ fn widely_separated_giou_diou_parity_17_detections() {
             );
         }
         assert_eq!(simd, scalar, "widely separated parity metric={metric:?}");
+        let scale = 1.0e-16;
+        let track_s = Box2D {
+            x1: track.x1 * scale,
+            y1: track.y1 * scale,
+            x2: track.x2 * scale,
+            y2: track.y2 * scale,
+        };
+        let far_s = Box2D {
+            x1: far.x1 * scale,
+            y1: far.y1 * scale,
+            x2: far.x2 * scale,
+            y2: far.y2 * scale,
+        };
+        let mut scaled = [0.0f64; 17];
+        compute_cost_matrix_scalar(&[track_s], &[far_s; 17], metric, &mut scaled).unwrap();
+        for i in 0..17 {
+            assert!(
+                (simd[i] - 1.0).abs() < 1e-4,
+                "widely separated cost {} must be ~1.0, not 0.5",
+                simd[i]
+            );
+            assert!(
+                (simd[i] - scaled[i]).abs() < 1e-4,
+                "widely separated cost {} vs rescaled {}",
+                simd[i],
+                scaled[i]
+            );
+        }
     }
 }
 

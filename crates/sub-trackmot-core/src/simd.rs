@@ -701,126 +701,114 @@ pub fn joseph_rank_one_scalar(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, 
 }
 
 #[inline]
-fn iou_from_parts(
-    ax1: f32,
-    ay1: f32,
-    ax2: f32,
-    ay2: f32,
-    a_area: f32,
-    bx1: f32,
-    by1: f32,
-    bx2: f32,
-    by2: f32,
-    b_area: f32,
-) -> f32 {
-    let ix1 = ax1.max(bx1);
-    let iy1 = ay1.max(by1);
-    let ix2 = ax2.min(bx2);
-    let iy2 = ay2.min(by2);
-    let iw = (ix2 - ix1).max(0.0);
-    let ih = (iy2 - iy1).max(0.0);
-    let inter = iw * ih;
-    let union = a_area + b_area - inter;
-    if union <= 1e-12 {
-        0.0
-    } else {
-        (inter / union).clamp(0.0, 1.0)
-    }
-}
-
-#[inline]
-fn giou_from_parts(
-    ax1: f32,
-    ay1: f32,
-    ax2: f32,
-    ay2: f32,
-    a_area: f32,
-    bx1: f32,
-    by1: f32,
-    bx2: f32,
-    by2: f32,
-    b_area: f32,
-) -> f32 {
-    let base = iou_from_parts(ax1, ay1, ax2, ay2, a_area, bx1, by1, bx2, by2, b_area);
-    let ix1 = ax1.max(bx1);
-    let iy1 = ay1.max(by1);
-    let ix2 = ax2.min(bx2);
-    let iy2 = ay2.min(by2);
-    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    let union = a_area + b_area - inter;
-    let cx1 = ax1.min(bx1);
-    let cy1 = ay1.min(by1);
-    let cx2 = ax2.max(bx2);
-    let cy2 = ay2.max(by2);
-    let c_area = (cx2 - cx1).max(0.0) * (cy2 - cy1).max(0.0);
-    if !c_area.is_finite() || c_area <= 1e-12 {
-        base
-    } else {
-        (base - (c_area - union) / c_area).clamp(-1.0, 1.0)
-    }
-}
-
-#[inline]
-fn diou_from_parts(
-    ax1: f32,
-    ay1: f32,
-    ax2: f32,
-    ay2: f32,
-    a_area: f32,
-    bx1: f32,
-    by1: f32,
-    bx2: f32,
-    by2: f32,
-    b_area: f32,
-) -> f32 {
-    let base = iou_from_parts(ax1, ay1, ax2, ay2, a_area, bx1, by1, bx2, by2, b_area);
-    let acx = 0.5 * (ax1 + ax2);
-    let acy = 0.5 * (ay1 + ay2);
-    let bcx = 0.5 * (bx1 + bx2);
-    let bcy = 0.5 * (by1 + by2);
-    let dx = acx - bcx;
-    let dy = acy - bcy;
-    let rho2 = dx * dx + dy * dy;
-    let cx1 = ax1.min(bx1);
-    let cy1 = ay1.min(by1);
-    let cx2 = ax2.max(bx2);
-    let cy2 = ay2.max(by2);
-    let cw = (cx2 - cx1).max(0.0);
-    let ch = (cy2 - cy1).max(0.0);
-    let c2 = cw * cw + ch * ch;
-    if !c2.is_finite() || !rho2.is_finite() || c2 <= 1e-12 {
-        base
-    } else {
-        (base - rho2 / c2).clamp(-1.0, 1.0)
-    }
-}
-
-#[inline]
 fn lane_cost(
     tb: Box2D,
-    a_area: f32,
+    _a_area: f32,
     bx1: f32,
     by1: f32,
     bx2: f32,
     by2: f32,
-    b_area: f32,
+    _b_area: f32,
     metric: CostMetric,
 ) -> f64 {
-    let m = match metric {
-        CostMetric::IoU | CostMetric::Mahalanobis3d => iou_from_parts(
-            tb.x1, tb.y1, tb.x2, tb.y2, a_area, bx1, by1, bx2, by2, b_area,
-        ),
-        CostMetric::GIoU => giou_from_parts(
-            tb.x1, tb.y1, tb.x2, tb.y2, a_area, bx1, by1, bx2, by2, b_area,
-        ),
-        CostMetric::DIoU => diou_from_parts(
-            tb.x1, tb.y1, tb.x2, tb.y2, a_area, bx1, by1, bx2, by2, b_area,
-        ),
-    };
-    match metric {
-        CostMetric::IoU | CostMetric::Mahalanobis3d => (1.0 - m) as f64,
-        CostMetric::GIoU | CostMetric::DIoU => (0.5 * (1.0 - m)) as f64,
+    metric_cost_scalar(
+        tb,
+        Box2D {
+            x1: bx1,
+            y1: by1,
+            x2: bx2,
+            y2: by2,
+        },
+        metric,
+    )
+}
+
+#[inline]
+fn pair_f32_overflows(tb: Box2D, db: Box2D, metric: CostMetric) -> bool {
+    let iw = (tb.x2.min(db.x2) - tb.x1.max(db.x1)).max(0.0);
+    let ih = (tb.y2.min(db.y2) - tb.y1.max(db.y1)).max(0.0);
+    let inter = iw * ih;
+    let union = (tb.area() - inter) + db.area();
+    if !inter.is_finite() || !union.is_finite() {
+        return true;
     }
+    match metric {
+        CostMetric::IoU | CostMetric::Mahalanobis3d => false,
+        CostMetric::GIoU => {
+            let cw = (tb.x2.max(db.x2) - tb.x1.min(db.x1)).max(0.0);
+            let ch = (tb.y2.max(db.y2) - tb.y1.min(db.y1)).max(0.0);
+            !(cw * ch).is_finite()
+        }
+        CostMetric::DIoU => {
+            let (ax, ay) = tb.center();
+            let (bx, by) = db.center();
+            let dx = ax - bx;
+            let dy = ay - by;
+            let rho2 = dx * dx + dy * dy;
+            let cw = (tb.x2.max(db.x2) - tb.x1.min(db.x1)).max(0.0);
+            let ch = (tb.y2.max(db.y2) - tb.y1.min(db.y1)).max(0.0);
+            let c2 = cw * cw + ch * ch;
+            !rho2.is_finite() || !c2.is_finite()
+        }
+    }
+}
+
+#[inline]
+fn repair_overflow_lanes(
+    tb: Box2D,
+    x1: &[f32],
+    y1: &[f32],
+    x2: &[f32],
+    y2: &[f32],
+    metric: CostMetric,
+    out: &mut [f64],
+    start: usize,
+    lanes: usize,
+    overflow_bits: u32,
+) {
+    if overflow_bits == 0 {
+        return;
+    }
+    for k in 0..lanes {
+        if overflow_bits & (1u32 << k) != 0 {
+            out[start + k] = lane_cost(
+                tb,
+                0.0,
+                x1[start + k],
+                y1[start + k],
+                x2[start + k],
+                y2[start + k],
+                0.0,
+                metric,
+            );
+        }
+    }
+}
+
+#[inline]
+fn chunk_overflow_bits(
+    tb: Box2D,
+    x1: &[f32],
+    y1: &[f32],
+    x2: &[f32],
+    y2: &[f32],
+    metric: CostMetric,
+    start: usize,
+    lanes: usize,
+) -> u32 {
+    let mut bits = 0u32;
+    for k in 0..lanes {
+        let db = Box2D {
+            x1: x1[start + k],
+            y1: y1[start + k],
+            x2: x2[start + k],
+            y2: y2[start + k],
+        };
+        if pair_f32_overflows(tb, db, metric) {
+            bits |= 1u32 << k;
+        }
+    }
+    bits
 }
 
 // Cost kernels evaluate IoU/GIoU/DIoU with SIMD arithmetic across lanes, then
@@ -926,6 +914,67 @@ mod x86 {
     }
 
     #[target_feature(enable = "sse2")]
+    unsafe fn finite4(v: __m128) -> __m128 {
+        let abs = _mm_and_ps(v, _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
+        _mm_cmple_ps(abs, _mm_set1_ps(f32::MAX))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn sse_chunk_overflow(
+        tb: Box2D,
+        a_area: f32,
+        bx1: __m128,
+        by1: __m128,
+        bx2: __m128,
+        by2: __m128,
+        b_area: __m128,
+        metric: CostMetric,
+    ) -> bool {
+        unsafe {
+            let ax1 = _mm_set1_ps(tb.x1);
+            let ay1 = _mm_set1_ps(tb.y1);
+            let ax2 = _mm_set1_ps(tb.x2);
+            let ay2 = _mm_set1_ps(tb.y2);
+            let aa = _mm_set1_ps(a_area);
+            let zero = _mm_setzero_ps();
+            let inter = _mm_mul_ps(
+                _mm_max_ps(_mm_sub_ps(_mm_min_ps(ax2, bx2), _mm_max_ps(ax1, bx1)), zero),
+                _mm_max_ps(_mm_sub_ps(_mm_min_ps(ay2, by2), _mm_max_ps(ay1, by1)), zero),
+            );
+            let union = _mm_add_ps(_mm_sub_ps(aa, inter), b_area);
+            let mut finite = _mm_and_ps(finite4(inter), finite4(union));
+            match metric {
+                CostMetric::GIoU => {
+                    let c_area = _mm_mul_ps(
+                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero),
+                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero),
+                    );
+                    finite = _mm_and_ps(finite, finite4(c_area));
+                }
+                CostMetric::DIoU => {
+                    let dx = _mm_sub_ps(
+                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ax1, ax2)),
+                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(bx1, bx2)),
+                    );
+                    let dy = _mm_sub_ps(
+                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ay1, ay2)),
+                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(by1, by2)),
+                    );
+                    let rho2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                    let cw =
+                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero);
+                    let ch =
+                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero);
+                    let c2 = _mm_add_ps(_mm_mul_ps(cw, cw), _mm_mul_ps(ch, ch));
+                    finite = _mm_and_ps(finite, _mm_and_ps(finite4(rho2), finite4(c2)));
+                }
+                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
+            }
+            _mm_movemask_ps(finite) != 0xF
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
     unsafe fn iou_sse(
         ax1: __m128,
         ay1: __m128,
@@ -946,7 +995,7 @@ mod x86 {
         let iw = _mm_max_ps(_mm_sub_ps(ix2, ix1), zero);
         let ih = _mm_max_ps(_mm_sub_ps(iy2, iy1), zero);
         let inter = _mm_mul_ps(iw, ih);
-        let union = _mm_sub_ps(_mm_add_ps(a_area, b_area), inter);
+        let union = _mm_add_ps(_mm_sub_ps(a_area, inter), b_area);
         let small = _mm_cmple_ps(union, _mm_set1_ps(1e-12));
         let ratio = _mm_div_ps(inter, union);
         let clamped = _mm_min_ps(_mm_max_ps(ratio, zero), _mm_set1_ps(1.0));
@@ -982,7 +1031,7 @@ mod x86 {
                     _mm_max_ps(_mm_sub_ps(ix2, ix1), zero),
                     _mm_max_ps(_mm_sub_ps(iy2, iy1), zero),
                 );
-                let union = _mm_sub_ps(_mm_add_ps(aa, b_area), inter);
+                let union = _mm_add_ps(_mm_sub_ps(aa, inter), b_area);
                 let c_area = _mm_mul_ps(
                     _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero),
                     _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero),
@@ -1056,23 +1105,100 @@ mod x86 {
         while i + 4 <= n {
             // SAFETY: `i + 4 <= n` and every SoA slice has length `n`.
             unsafe {
-                let m = metric_sse(
-                    tb,
-                    a_area,
-                    _mm_loadu_ps(x1.as_ptr().add(i)),
-                    _mm_loadu_ps(y1.as_ptr().add(i)),
-                    _mm_loadu_ps(x2.as_ptr().add(i)),
-                    _mm_loadu_ps(y2.as_ptr().add(i)),
-                    _mm_loadu_ps(area.as_ptr().add(i)),
-                    metric,
-                );
+                let bx1 = _mm_loadu_ps(x1.as_ptr().add(i));
+                let by1 = _mm_loadu_ps(y1.as_ptr().add(i));
+                let bx2 = _mm_loadu_ps(x2.as_ptr().add(i));
+                let by2 = _mm_loadu_ps(y2.as_ptr().add(i));
+                let ba = _mm_loadu_ps(area.as_ptr().add(i));
+                let m = metric_sse(tb, a_area, bx1, by1, bx2, by2, ba, metric);
                 store_cost4(m, metric, out, i);
+                if sse_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
+                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
+                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
+                }
             }
             i += 4;
         }
         while i < n {
             out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
             i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn finite8(v: __m256) -> __m256 {
+        let abs = _mm256_and_ps(v, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
+        _mm256_cmp_ps(abs, _mm256_set1_ps(f32::MAX), _CMP_LE_OS)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_chunk_overflow(
+        tb: Box2D,
+        a_area: f32,
+        bx1: __m256,
+        by1: __m256,
+        bx2: __m256,
+        by2: __m256,
+        b_area: __m256,
+        metric: CostMetric,
+    ) -> bool {
+        unsafe {
+            let ax1 = _mm256_set1_ps(tb.x1);
+            let ay1 = _mm256_set1_ps(tb.y1);
+            let ax2 = _mm256_set1_ps(tb.x2);
+            let ay2 = _mm256_set1_ps(tb.y2);
+            let aa = _mm256_set1_ps(a_area);
+            let zero = _mm256_setzero_ps();
+            let inter = _mm256_mul_ps(
+                _mm256_max_ps(
+                    _mm256_sub_ps(_mm256_min_ps(ax2, bx2), _mm256_max_ps(ax1, bx1)),
+                    zero,
+                ),
+                _mm256_max_ps(
+                    _mm256_sub_ps(_mm256_min_ps(ay2, by2), _mm256_max_ps(ay1, by1)),
+                    zero,
+                ),
+            );
+            let union = _mm256_add_ps(_mm256_sub_ps(aa, inter), b_area);
+            let mut finite = _mm256_and_ps(finite8(inter), finite8(union));
+            match metric {
+                CostMetric::GIoU => {
+                    let c_area = _mm256_mul_ps(
+                        _mm256_max_ps(
+                            _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
+                            zero,
+                        ),
+                        _mm256_max_ps(
+                            _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
+                            zero,
+                        ),
+                    );
+                    finite = _mm256_and_ps(finite, finite8(c_area));
+                }
+                CostMetric::DIoU => {
+                    let dx = _mm256_sub_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ax1, ax2)),
+                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(bx1, bx2)),
+                    );
+                    let dy = _mm256_sub_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ay1, ay2)),
+                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(by1, by2)),
+                    );
+                    let rho2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+                    let cw = _mm256_max_ps(
+                        _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
+                        zero,
+                    );
+                    let ch = _mm256_max_ps(
+                        _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
+                        zero,
+                    );
+                    let c2 = _mm256_add_ps(_mm256_mul_ps(cw, cw), _mm256_mul_ps(ch, ch));
+                    finite = _mm256_and_ps(finite, _mm256_and_ps(finite8(rho2), finite8(c2)));
+                }
+                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
+            }
+            _mm256_movemask_ps(finite) != 0xFF
         }
     }
 
@@ -1098,7 +1224,7 @@ mod x86 {
             _mm256_max_ps(_mm256_sub_ps(ix2, ix1), zero),
             _mm256_max_ps(_mm256_sub_ps(iy2, iy1), zero),
         );
-        let union = _mm256_sub_ps(_mm256_add_ps(a_area, b_area), inter);
+        let union = _mm256_add_ps(_mm256_sub_ps(a_area, inter), b_area);
         let small = _mm256_cmp_ps(union, _mm256_set1_ps(1e-12), _CMP_LE_OS);
         let ratio = _mm256_div_ps(inter, union);
         let clamped = _mm256_min_ps(_mm256_max_ps(ratio, zero), _mm256_set1_ps(1.0));
@@ -1147,7 +1273,7 @@ mod x86 {
                                 zero,
                             ),
                         );
-                        let union = _mm256_sub_ps(_mm256_add_ps(aa, ba), inter);
+                        let union = _mm256_add_ps(_mm256_sub_ps(aa, inter), ba);
                         let c_area = _mm256_mul_ps(
                             _mm256_max_ps(
                                 _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
@@ -1222,12 +1348,94 @@ mod x86 {
                 let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(cost, 1));
                 _mm256_storeu_pd(out.as_mut_ptr().add(i), lo);
                 _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), hi);
+                if avx2_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
+                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 8);
+                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 8, bits);
+                }
             }
             i += 8;
         }
         while i < n {
             out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
             i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn finite16(v: __m512) -> u16 {
+        // AVX-512F has no bitwise AND on `__m512` without DQ. Bound both signs.
+        _mm512_cmp_ps_mask(v, _mm512_set1_ps(f32::MAX), _CMP_LE_OS)
+            & _mm512_cmp_ps_mask(v, _mm512_set1_ps(-f32::MAX), _CMP_GE_OS)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn avx512_chunk_overflow(
+        tb: Box2D,
+        a_area: f32,
+        bx1: __m512,
+        by1: __m512,
+        bx2: __m512,
+        by2: __m512,
+        b_area: __m512,
+        metric: CostMetric,
+    ) -> bool {
+        unsafe {
+            let ax1 = _mm512_set1_ps(tb.x1);
+            let ay1 = _mm512_set1_ps(tb.y1);
+            let ax2 = _mm512_set1_ps(tb.x2);
+            let ay2 = _mm512_set1_ps(tb.y2);
+            let aa = _mm512_set1_ps(a_area);
+            let zero = _mm512_setzero_ps();
+            let inter = _mm512_mul_ps(
+                _mm512_max_ps(
+                    _mm512_sub_ps(_mm512_min_ps(ax2, bx2), _mm512_max_ps(ax1, bx1)),
+                    zero,
+                ),
+                _mm512_max_ps(
+                    _mm512_sub_ps(_mm512_min_ps(ay2, by2), _mm512_max_ps(ay1, by1)),
+                    zero,
+                ),
+            );
+            let union = _mm512_add_ps(_mm512_sub_ps(aa, inter), b_area);
+            let mut finite = finite16(inter) & finite16(union);
+            match metric {
+                CostMetric::GIoU => {
+                    let c_area = _mm512_mul_ps(
+                        _mm512_max_ps(
+                            _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
+                            zero,
+                        ),
+                        _mm512_max_ps(
+                            _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
+                            zero,
+                        ),
+                    );
+                    finite &= finite16(c_area);
+                }
+                CostMetric::DIoU => {
+                    let dx = _mm512_sub_ps(
+                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ax1, ax2)),
+                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(bx1, bx2)),
+                    );
+                    let dy = _mm512_sub_ps(
+                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ay1, ay2)),
+                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(by1, by2)),
+                    );
+                    let rho2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+                    let cw = _mm512_max_ps(
+                        _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
+                        zero,
+                    );
+                    let ch = _mm512_max_ps(
+                        _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
+                        zero,
+                    );
+                    let c2 = _mm512_add_ps(_mm512_mul_ps(cw, cw), _mm512_mul_ps(ch, ch));
+                    finite &= finite16(rho2) & finite16(c2);
+                }
+                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
+            }
+            finite != 0xFFFF
         }
     }
 
@@ -1269,7 +1477,7 @@ mod x86 {
                         zero,
                     ),
                 );
-                let union = _mm512_sub_ps(_mm512_add_ps(aa, ba), inter);
+                let union = _mm512_add_ps(_mm512_sub_ps(aa, inter), ba);
                 let small = _mm512_cmp_ps_mask(union, _mm512_set1_ps(1e-12), _CMP_LE_OS);
                 let ratio = _mm512_div_ps(inter, union);
                 let clamped = _mm512_min_ps(_mm512_max_ps(ratio, zero), _mm512_set1_ps(1.0));
@@ -1340,6 +1548,10 @@ mod x86 {
                 let hi = _mm512_cvtps_pd(_mm256_loadu_ps(lanes.as_ptr().add(8)));
                 _mm512_storeu_pd(out.as_mut_ptr().add(i), lo);
                 _mm512_storeu_pd(out.as_mut_ptr().add(i + 8), hi);
+                if avx512_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
+                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 16);
+                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 16, bits);
+                }
             }
             i += 16;
         }
@@ -1567,6 +1779,65 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
+    unsafe fn finite4(v: float32x4_t) -> uint32x4_t {
+        vcleq_f32(vabsq_f32(v), vdupq_n_f32(f32::MAX))
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn neon_chunk_overflow(
+        tb: Box2D,
+        a_area: f32,
+        bx1: float32x4_t,
+        by1: float32x4_t,
+        bx2: float32x4_t,
+        by2: float32x4_t,
+        b_area: float32x4_t,
+        metric: CostMetric,
+    ) -> bool {
+        unsafe {
+            let ax1 = vdupq_n_f32(tb.x1);
+            let ay1 = vdupq_n_f32(tb.y1);
+            let ax2 = vdupq_n_f32(tb.x2);
+            let ay2 = vdupq_n_f32(tb.y2);
+            let aa = vdupq_n_f32(a_area);
+            let zero = vdupq_n_f32(0.0);
+            let inter = vmulq_f32(
+                vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
+                vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
+            );
+            let union = vaddq_f32(vsubq_f32(aa, inter), b_area);
+            let mut finite = vandq_u32(finite4(inter), finite4(union));
+            match metric {
+                CostMetric::GIoU => {
+                    let c_area = vmulq_f32(
+                        vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero),
+                        vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero),
+                    );
+                    finite = vandq_u32(finite, finite4(c_area));
+                }
+                CostMetric::DIoU => {
+                    let half = vdupq_n_f32(0.5);
+                    let dx = vsubq_f32(
+                        vmulq_f32(half, vaddq_f32(ax1, ax2)),
+                        vmulq_f32(half, vaddq_f32(bx1, bx2)),
+                    );
+                    let dy = vsubq_f32(
+                        vmulq_f32(half, vaddq_f32(ay1, ay2)),
+                        vmulq_f32(half, vaddq_f32(by1, by2)),
+                    );
+                    let rho2 = vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy));
+                    let cw = vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero);
+                    let ch = vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero);
+                    let c2 = vaddq_f32(vmulq_f32(cw, cw), vmulq_f32(ch, ch));
+                    finite = vandq_u32(finite, vandq_u32(finite4(rho2), finite4(c2)));
+                }
+                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
+            }
+            vminvq_u32(finite) != u32::MAX
+        }
+    }
+
+    #[target_feature(enable = "neon")]
     unsafe fn iou_neon(
         ax1: float32x4_t,
         ay1: float32x4_t,
@@ -1584,7 +1855,7 @@ mod neon {
             vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
             vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
         );
-        let union = vsubq_f32(vaddq_f32(a_area, b_area), inter);
+        let union = vaddq_f32(vsubq_f32(a_area, inter), b_area);
         let small = vcleq_f32(union, vdupq_n_f32(1e-12));
         let ratio = vdivq_f32(inter, union);
         let clamped = vminq_f32(vmaxq_f32(ratio, zero), vdupq_n_f32(1.0));
@@ -1627,7 +1898,7 @@ mod neon {
                             vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
                             vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
                         );
-                        let union = vsubq_f32(vaddq_f32(aa, ba), inter);
+                        let union = vaddq_f32(vsubq_f32(aa, inter), ba);
                         let c_area = vmulq_f32(
                             vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero),
                             vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero),
@@ -1682,6 +1953,10 @@ mod neon {
                 out[i + 1] = lanes[1] as f64;
                 out[i + 2] = lanes[2] as f64;
                 out[i + 3] = lanes[3] as f64;
+                if neon_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
+                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
+                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
+                }
             }
             i += 4;
         }
@@ -1785,7 +2060,7 @@ mod wasm {
                 f32x4_max(f32x4_sub(f32x4_min(ax2, bx2), f32x4_max(ax1, bx1)), zero),
                 f32x4_max(f32x4_sub(f32x4_min(ay2, by2), f32x4_max(ay1, by1)), zero),
             );
-            let union = f32x4_sub(f32x4_add(aa, ba), inter);
+            let union = f32x4_add(f32x4_sub(aa, inter), ba);
             let small = f32x4_le(union, f32x4_splat(1e-12));
             let ratio = f32x4_div(inter, union);
             let clamped = f32x4_min(f32x4_max(ratio, zero), f32x4_splat(1.0));
@@ -1845,6 +2120,45 @@ mod wasm {
             out[i + 1] = lanes[1] as f64;
             out[i + 2] = lanes[2] as f64;
             out[i + 3] = lanes[3] as f64;
+            let finite_inter = f32x4_le(f32x4_abs(inter), f32x4_splat(f32::MAX));
+            let finite_union = f32x4_le(f32x4_abs(union), f32x4_splat(f32::MAX));
+            let mut finite = v128_and(finite_inter, finite_union);
+            match metric {
+                CostMetric::GIoU => {
+                    let c_area = f32x4_mul(
+                        f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero),
+                        f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero),
+                    );
+                    finite = v128_and(finite, f32x4_le(f32x4_abs(c_area), f32x4_splat(f32::MAX)));
+                }
+                CostMetric::DIoU => {
+                    let half = f32x4_splat(0.5);
+                    let dx = f32x4_sub(
+                        f32x4_mul(half, f32x4_add(ax1, ax2)),
+                        f32x4_mul(half, f32x4_add(bx1, bx2)),
+                    );
+                    let dy = f32x4_sub(
+                        f32x4_mul(half, f32x4_add(ay1, ay2)),
+                        f32x4_mul(half, f32x4_add(by1, by2)),
+                    );
+                    let rho2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
+                    let cw = f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero);
+                    let ch = f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero);
+                    let c2 = f32x4_add(f32x4_mul(cw, cw), f32x4_mul(ch, ch));
+                    finite = v128_and(
+                        finite,
+                        v128_and(
+                            f32x4_le(f32x4_abs(rho2), f32x4_splat(f32::MAX)),
+                            f32x4_le(f32x4_abs(c2), f32x4_splat(f32::MAX)),
+                        ),
+                    );
+                }
+                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
+            }
+            if u32x4_bitmask(finite) != 0xF {
+                let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
+                repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
+            }
             i += 4;
         }
         while i < n {
