@@ -5,7 +5,7 @@ use crate::cost::{compute_cost_matrix_into, diou, giou, iou, Box2D};
 use crate::error::TrackError;
 use crate::format::{CostMetric, TrackState, TrackerMode};
 use crate::jv::JvWorkspace;
-use crate::kalman::{ocm_direction_cost, KalmanBox};
+use crate::kalman::{ocm_direction_cost, TrackFilter};
 
 /// Default frame interval used when the caller does not supply a timestamp.
 pub const DEFAULT_DT_S: f64 = 1.0 / 30.0;
@@ -104,8 +104,8 @@ pub fn detection_is_valid(d: &Detection) -> bool {
 struct InternalTrack {
     active: bool,
     track_id: u64,
-    kf: KalmanBox,
-    last_obs_kf: KalmanBox,
+    kf: TrackFilter,
+    last_obs_kf: TrackFilter,
     last_obs: Box2D,
     last_dir: (f64, f64),
     score: f32,
@@ -122,14 +122,8 @@ impl InternalTrack {
         Self {
             active: false,
             track_id: 0,
-            kf: KalmanBox {
-                x: [0.0; 7],
-                p: [[0.0; 7]; 7],
-            },
-            last_obs_kf: KalmanBox {
-                x: [0.0; 7],
-                p: [[0.0; 7]; 7],
-            },
+            kf: TrackFilter::EMPTY,
+            last_obs_kf: TrackFilter::EMPTY,
             last_obs: Box2D {
                 x1: 0.0,
                 y1: 0.0,
@@ -193,6 +187,8 @@ pub struct FixedTracker<const MAX_TRACKS: usize, const MAX_DETS: usize> {
     tracks: [InternalTrack; MAX_TRACKS],
     next_id: u64,
     jv: JvWorkspace<MAX_TRACKS, MAX_DETS>,
+    row_match: [i32; MAX_TRACKS],
+    col_match: [i32; MAX_DETS],
     last_timestamp_us: Option<u64>,
     dt_s: f64,
     #[cfg(feature = "alloc")]
@@ -225,6 +221,8 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
             tracks: [InternalTrack::empty(); MAX_TRACKS],
             next_id: 1,
             jv: JvWorkspace::new(),
+            row_match: [-1; MAX_TRACKS],
+            col_match: [-1; MAX_DETS],
             last_timestamp_us: None,
             dt_s: DEFAULT_DT_S,
             #[cfg(feature = "alloc")]
@@ -367,21 +365,20 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
 
         // Stage 2: low-score recovery for unmatched tracks (ByteTrack / OC-SORT / MR2).
         if self.config.mode != TrackerMode::ByteTraX && nl > 0 {
-            let mut rem_slots = [0usize; MAX_TRACKS];
-            let mut rem_boxes = [Box2D::default(); MAX_TRACKS];
+            // Compact unmatched predictions in place for the second stage.
             let mut nr = 0usize;
             for i in 0..nt {
                 let s = t_slots[i];
                 if !track_matched[s] {
-                    rem_slots[nr] = s;
-                    rem_boxes[nr] = t_boxes[i];
+                    t_slots[nr] = s;
+                    t_boxes[nr] = t_boxes[i];
                     nr += 1;
                 }
             }
             if nr > 0 {
                 self.associate_stage(
-                    &rem_slots[..nr],
-                    &rem_boxes[..nr],
+                    &t_slots[..nr],
+                    &t_boxes[..nr],
                     &low_idx[..nl],
                     &low_boxes[..nl],
                     detections,
@@ -420,7 +417,7 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
                 } else {
                     TrackState::Tentative
                 };
-                let kf = KalmanBox::init(d.bbox);
+                let kf = TrackFilter::init(d.bbox);
                 self.tracks[slot] = InternalTrack {
                     active: true,
                     track_id: id,
@@ -465,8 +462,6 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
             return;
         }
 
-        let mut row_m = [-1i32; MAX_TRACKS];
-        let mut col_m = [-1i32; MAX_DETS];
         if use_len > self.cost_buf.len() {
             let config = self.config;
             let tracks = &self.tracks;
@@ -479,8 +474,8 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
                     |r, row| {
                         fill_assoc_cost_row(config, tracks, r, t_slots, t_boxes, det_boxes, row);
                     },
-                    &mut row_m[..nr],
-                    &mut col_m[..nc],
+                    &mut self.row_match[..nr],
+                    &mut self.col_match[..nc],
                 )
                 .is_err()
             {
@@ -534,18 +529,18 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
                     nr,
                     nc,
                     thresh,
-                    &mut row_m[..nr],
-                    &mut col_m[..nc],
+                    &mut self.row_match[..nr],
+                    &mut self.col_match[..nc],
                 )
                 .is_err()
             {
                 return;
             }
         }
-        for (r, &mc) in row_m[..nr].iter().enumerate() {
+        for (r, &slot) in t_slots.iter().enumerate() {
+            let mc = self.row_match[r];
             if mc >= 0 {
                 let c = mc as usize;
-                let slot = t_slots[r];
                 let di = det_indices[c];
                 if !det_matched[di] {
                     self.apply_match(slot, &all_dets[di], low_res_frame);

@@ -30,12 +30,21 @@ pub fn validate_jv_inputs(
     if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
         return Err(TrackError::OutputTooSmall);
     }
-    for &val in &costs[..need] {
-        if val.is_finite() && val.abs() > MAX_JV_ABS_COST {
-            return Err(TrackError::InvalidArgument);
-        }
+    if invalid_costs(&costs[..need]) {
+        return Err(TrackError::InvalidArgument);
     }
     Ok(need)
+}
+
+fn invalid_costs(costs: &[f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if costs.len() >= 8 && crate::simd::avx512_available() {
+        // SAFETY: checked F, BW and VL above.
+        return unsafe { crate::simd::invalid_costs(costs) };
+    }
+    costs
+        .iter()
+        .any(|c| c.is_finite() && c.abs() > MAX_JV_ABS_COST)
 }
 
 /// Reusable zero-allocation workspace for rectangular Jonker-Volgenant assignment.
@@ -91,162 +100,130 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
         if cols == 0 {
             return Ok((rows as f64) * reject_cost);
         }
-        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-        {
-            if crate::simd::avx512_available() {
-                return Ok(unsafe {
-                    self.solve_validated_unchecked(
-                        costs,
-                        rows,
-                        cols,
-                        reject_cost,
-                        out_row_match,
-                        out_col_match,
-                    )
-                });
-            }
-        }
-        #[cfg(all(
-            feature = "simd",
-            not(all(target_arch = "x86_64", target_feature = "sse2"))
-        ))]
-        {
-            return Ok(unsafe {
-                self.solve_validated_unchecked(
-                    costs,
-                    rows,
-                    cols,
-                    reject_cost,
-                    out_row_match,
-                    out_col_match,
-                )
-            });
-        }
-
-        #[cfg(not(all(
-            feature = "simd",
-            not(all(target_arch = "x86_64", target_feature = "sse2"))
-        )))]
-        {
-            // Initialize feasible duals: u[r] <= reject_cost, u[r] + v[j] <= C[r, j], v[j] <= 0.
-            for (r, ur) in self.u.iter_mut().enumerate().take(rows) {
-                let mut min_c = reject_cost;
-                let base = r * cols;
-                for &val in &costs[base..base + cols] {
-                    if val.is_finite() && val < min_c {
-                        min_c = val;
-                    }
+        self.v[..cols].fill(0.0);
+        // Until the first contested minimum all column duals remain zero.
+        // A free first minimum is exactly the first zero-slack sink. A tie
+        // with rejection goes to rejection, just as in the full search.
+        let mut zero_duals = true;
+        // A shortest path normally touches only a few columns. Record them
+        // for the dual update instead of scanning the entire row again.
+        let mut visited = [0u16; MAX_N];
+        for i in 0..rows {
+            let row = &costs[i * cols..(i + 1) * cols];
+            let (min_col, min_cost) = row_minimum(row, reject_cost);
+            self.u[i] = min_cost;
+            if zero_duals {
+                let Some(j) = min_col else { continue };
+                if out_col_match[j] < 0 {
+                    out_col_match[j] = i as i32;
+                    out_row_match[i] = j as i32;
+                    continue;
                 }
-                *ur = min_c;
+                zero_duals = false;
             }
-            self.v[..cols].fill(0.0);
+            self.min_slack[..cols].fill(f64::INFINITY);
+            // A predecessor is written on every finite slack improvement.
+            let mut count = 0;
+            self.visited_col[..cols].fill(false);
 
-            for i in 0..rows {
-                self.min_slack[..cols].fill(f64::INFINITY);
-                self.prev_col[..cols].fill(-1);
-                self.visited_col[..cols].fill(false);
+            let mut cur_row = i;
+            let mut prev_from_cur_row: i32 = -1;
+            let mut d = 0.0f64;
+            let mut best_rej = reject_cost - self.u[i];
+            let mut rej_pred_col: i32 = -1;
+            let sink_is_reject: bool;
+            let sink_col: i32;
 
-                let mut cur_row = i;
-                let mut prev_from_cur_row: i32 = -1;
-                let mut d = 0.0f64;
-                let mut best_rej = reject_cost - self.u[i];
-                let mut rej_pred_col: i32 = -1;
-                let sink_is_reject: bool;
-                let sink_col: i32;
+            loop {
+                let base = cur_row * cols;
+                let u_cur = self.u[cur_row];
+                let rej_cand = d + (reject_cost - u_cur);
+                if rej_cand < best_rej {
+                    best_rej = rej_cand;
+                    rej_pred_col = prev_from_cur_row;
+                }
 
-                loop {
-                    let base = cur_row * cols;
-                    let u_cur = self.u[cur_row];
-                    let rej_cand = d + (reject_cost - u_cur);
-                    if rej_cand < best_rej {
-                        best_rej = rej_cand;
-                        rej_pred_col = prev_from_cur_row;
-                    }
-
-                    jv_expand_slack(
-                        &costs[base..base + cols],
-                        &self.visited_col[..cols],
-                        u_cur,
-                        &self.v[..cols],
-                        d,
-                        prev_from_cur_row,
-                        &mut self.min_slack[..cols],
-                        &mut self.prev_col[..cols],
-                    );
-                    let (best_j, best_val) =
-                        jv_pick_argmin(&self.min_slack[..cols], &self.visited_col[..cols]);
-
-                    match best_j {
-                        Some(j_star) if best_val < best_rej => {
-                            self.visited_col[j_star] = true;
-                            d = best_val;
-                            let matched_r = out_col_match[j_star];
-                            if matched_r < 0 {
-                                sink_is_reject = false;
-                                sink_col = j_star as i32;
-                                break;
-                            }
-                            cur_row = matched_r as usize;
-                            prev_from_cur_row = j_star as i32;
-                        }
-                        _ => {
-                            d = best_rej;
-                            sink_is_reject = true;
-                            sink_col = -1;
+                let (best_j, best_val) = expand_and_pick(
+                    &costs[base..base + cols],
+                    &self.visited_col[..cols],
+                    u_cur,
+                    &self.v[..cols],
+                    d,
+                    prev_from_cur_row,
+                    &mut self.min_slack[..cols],
+                    &mut self.prev_col[..cols],
+                );
+                match best_j {
+                    Some(j_star) if best_val < best_rej => {
+                        self.visited_col[j_star] = true;
+                        visited[count] = j_star as u16; // MAX_JV_DIM fits in u16
+                        count += 1;
+                        d = best_val;
+                        let matched_r = out_col_match[j_star];
+                        if matched_r < 0 {
+                            sink_is_reject = false;
+                            sink_col = j_star as i32;
                             break;
                         }
+                        cur_row = matched_r as usize;
+                        prev_from_cur_row = j_star as i32;
+                    }
+                    _ => {
+                        d = best_rej;
+                        sink_is_reject = true;
+                        sink_col = -1;
+                        break;
                     }
                 }
+            }
 
-                // Dual update preserving complementary slackness and implicit rejection bounds.
-                let delta = d;
-                self.u[i] += delta;
-                for j in 0..cols {
-                    if self.visited_col[j] {
-                        let slack = delta - self.min_slack[j];
-                        let matched_r = out_col_match[j];
-                        if matched_r >= 0 {
-                            self.u[matched_r as usize] += slack;
-                        }
-                        self.v[j] -= slack;
-                    }
+            // Dual update preserving complementary slackness and implicit rejection bounds.
+            let delta = d;
+            self.u[i] += delta;
+            for &column in &visited[..count] {
+                let j = column as usize;
+                let slack = delta - self.min_slack[j];
+                let matched_r = out_col_match[j];
+                if matched_r >= 0 {
+                    self.u[matched_r as usize] += slack;
                 }
+                self.v[j] -= slack;
+            }
 
-                // Augment matching along shortest path.
-                let mut c = if sink_is_reject {
-                    if rej_pred_col >= 0 {
-                        let old_r = out_col_match[rej_pred_col as usize] as usize;
-                        out_row_match[old_r] = -1;
-                    }
-                    rej_pred_col
+            // Augment matching along shortest path.
+            let mut c = if sink_is_reject {
+                if rej_pred_col >= 0 {
+                    let old_r = out_col_match[rej_pred_col as usize] as usize;
+                    out_row_match[old_r] = -1;
+                }
+                rej_pred_col
+            } else {
+                sink_col
+            };
+            while c >= 0 {
+                let cu = c as usize;
+                let pc = self.prev_col[cu];
+                let pr = if pc < 0 {
+                    i
                 } else {
-                    sink_col
+                    out_col_match[pc as usize] as usize
                 };
-                while c >= 0 {
-                    let cu = c as usize;
-                    let pc = self.prev_col[cu];
-                    let pr = if pc < 0 {
-                        i
-                    } else {
-                        out_col_match[pc as usize] as usize
-                    };
-                    out_row_match[pr] = c;
-                    out_col_match[cu] = pr as i32;
-                    c = pc;
-                }
+                out_row_match[pr] = c;
+                out_col_match[cu] = pr as i32;
+                c = pc;
             }
-
-            // Compute exact primal objective cost.
-            let mut total = 0.0f64;
-            for (r, &m) in out_row_match.iter().enumerate().take(rows) {
-                if m >= 0 {
-                    total += costs[r * cols + (m as usize)];
-                } else {
-                    total += reject_cost;
-                }
-            }
-            Ok(total)
         }
+
+        // Compute exact primal objective cost.
+        let mut total = 0.0f64;
+        for (r, &m) in out_row_match.iter().enumerate().take(rows) {
+            if m >= 0 {
+                total += costs[r * cols + (m as usize)];
+            } else {
+                total += reject_cost;
+            }
+        }
+        Ok(total)
     }
 
     /// Solve assignment by evaluating each cost row on demand into `O(MAX_N)` scratch.
@@ -407,164 +384,47 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
         }
         Ok(total)
     }
+}
 
-    /// Hot path after [`validate_jv_inputs`]. Caller guarantees dimensions and lengths.
-    #[cfg(feature = "simd")]
-    #[cfg_attr(
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        target_feature(enable = "avx512f,avx512bw,avx512vl")
-    )]
-    unsafe fn solve_validated_unchecked(
-        &mut self,
-        costs: &[f64],
-        rows: usize,
-        cols: usize,
-        reject_cost: f64,
-        out_row_match: &mut [i32],
-        out_col_match: &mut [i32],
-    ) -> f64 {
-        for r in 0..rows {
-            let mut min_c = reject_cost;
-            let base = r * cols;
-            for c in 0..cols {
-                let val = unsafe { *costs.get_unchecked(base + c) };
-                if val.is_finite() && val < min_c {
-                    min_c = val;
-                }
-            }
-            unsafe {
-                *self.u.get_unchecked_mut(r) = min_c;
-            }
-        }
-        for c in 0..cols {
-            unsafe {
-                *self.v.get_unchecked_mut(c) = 0.0;
-            }
-        }
-
-        for i in 0..rows {
-            for c in 0..cols {
-                unsafe {
-                    *self.min_slack.get_unchecked_mut(c) = f64::INFINITY;
-                    *self.prev_col.get_unchecked_mut(c) = -1;
-                    *self.visited_col.get_unchecked_mut(c) = false;
-                }
-            }
-
-            let mut cur_row = i;
-            let mut prev_from_cur_row: i32 = -1;
-            let mut d = 0.0f64;
-            let mut best_rej = reject_cost - unsafe { *self.u.get_unchecked(i) };
-            let mut rej_pred_col: i32 = -1;
-            let sink_is_reject: bool;
-            let sink_col: i32;
-
-            loop {
-                let base = cur_row * cols;
-                let u_cur = unsafe { *self.u.get_unchecked(cur_row) };
-                let rej_cand = d + (reject_cost - u_cur);
-                if rej_cand < best_rej {
-                    best_rej = rej_cand;
-                    rej_pred_col = prev_from_cur_row;
-                }
-
-                jv_expand_slack(
-                    unsafe { costs.get_unchecked(base..base + cols) },
-                    unsafe { self.visited_col.get_unchecked(..cols) },
-                    u_cur,
-                    unsafe { self.v.get_unchecked(..cols) },
-                    d,
-                    prev_from_cur_row,
-                    unsafe { self.min_slack.get_unchecked_mut(..cols) },
-                    unsafe { self.prev_col.get_unchecked_mut(..cols) },
-                );
-                let (best_j, best_val) =
-                    jv_pick_argmin(unsafe { self.min_slack.get_unchecked(..cols) }, unsafe {
-                        self.visited_col.get_unchecked(..cols)
-                    });
-
-                match best_j {
-                    Some(j_star) if best_val < best_rej => {
-                        unsafe {
-                            *self.visited_col.get_unchecked_mut(j_star) = true;
-                        }
-                        d = best_val;
-                        let matched_r = unsafe { *out_col_match.get_unchecked(j_star) };
-                        if matched_r < 0 {
-                            sink_is_reject = false;
-                            sink_col = j_star as i32;
-                            break;
-                        }
-                        cur_row = matched_r as usize;
-                        prev_from_cur_row = j_star as i32;
-                    }
-                    _ => {
-                        d = best_rej;
-                        sink_is_reject = true;
-                        sink_col = -1;
-                        break;
-                    }
-                }
-            }
-
-            let delta = d;
-            unsafe {
-                *self.u.get_unchecked_mut(i) += delta;
-            }
-            for j in 0..cols {
-                if unsafe { *self.visited_col.get_unchecked(j) } {
-                    let slack = delta - unsafe { *self.min_slack.get_unchecked(j) };
-                    let matched_r = unsafe { *out_col_match.get_unchecked(j) };
-                    if matched_r >= 0 {
-                        unsafe {
-                            *self.u.get_unchecked_mut(matched_r as usize) += slack;
-                        }
-                    }
-                    unsafe {
-                        *self.v.get_unchecked_mut(j) -= slack;
-                    }
-                }
-            }
-
-            let mut c = if sink_is_reject {
-                if rej_pred_col >= 0 {
-                    let old_r =
-                        unsafe { *out_col_match.get_unchecked(rej_pred_col as usize) } as usize;
-                    unsafe {
-                        *out_row_match.get_unchecked_mut(old_r) = -1;
-                    }
-                }
-                rej_pred_col
-            } else {
-                sink_col
-            };
-            while c >= 0 {
-                let cu = c as usize;
-                let pc = unsafe { *self.prev_col.get_unchecked(cu) };
-                let pr = if pc < 0 {
-                    i
-                } else {
-                    unsafe { *out_col_match.get_unchecked(pc as usize) as usize }
-                };
-                unsafe {
-                    *out_row_match.get_unchecked_mut(pr) = c;
-                    *out_col_match.get_unchecked_mut(cu) = pr as i32;
-                }
-                c = pc;
-            }
-        }
-
-        let mut total = 0.0f64;
-        for r in 0..rows {
-            let m = unsafe { *out_row_match.get_unchecked(r) };
-            if m >= 0 {
-                total += unsafe { *costs.get_unchecked(r * cols + m as usize) };
-            } else {
-                total += reject_cost;
-            }
-        }
-        total
+#[inline]
+fn row_minimum(row: &[f64], reject: f64) -> (Option<usize>, f64) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if row.len() >= 8 && crate::simd::avx512_available() {
+        // SAFETY: checked F, BW and VL above.
+        return unsafe { crate::simd::row_minimum(row, reject) };
     }
+    let mut best = reject;
+    let mut col = None;
+    for (j, &val) in row.iter().enumerate() {
+        if val.is_finite() && val < best {
+            best = val;
+            col = Some(j);
+        }
+    }
+    (col, best)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn expand_and_pick(
+    row: &[f64],
+    visited: &[bool],
+    u: f64,
+    v: &[f64],
+    d: f64,
+    from: i32,
+    slack: &mut [f64],
+    prev: &mut [i32],
+) -> (Option<usize>, f64) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if row.len() >= 8 && crate::simd::avx512_available() {
+        // SAFETY: feature check above. All slices have the validated column count.
+        return unsafe {
+            crate::simd::jv_update_slack_avx512::<true>(row, visited, u, v, d, from, slack, prev)
+        };
+    }
+    jv_expand_slack(row, visited, u, v, d, from, slack, prev);
+    jv_pick_argmin(slack, visited)
 }
 
 #[inline(always)]

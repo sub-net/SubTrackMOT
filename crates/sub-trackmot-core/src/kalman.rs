@@ -37,44 +37,7 @@ impl KalmanBox {
     /// Current estimated 2D bounding box.
     #[inline]
     pub fn bbox(&self) -> Box2D {
-        let cx = self.x[0];
-        let cy = self.x[1];
-        let s = self.x[2].max(1e-12);
-        let r = self.x[3].max(1e-12);
-        if !(cx.is_finite() && cy.is_finite() && s.is_finite() && r.is_finite()) {
-            return finite_fallback_box();
-        }
-        let w = libm::sqrt(s * r);
-        let h = libm::sqrt(s / r);
-        if !(w.is_finite() && h.is_finite()) {
-            return finite_fallback_box();
-        }
-        let mut x1 = (cx - 0.5 * w) as f32;
-        let mut y1 = (cy - 0.5 * h) as f32;
-        let mut x2 = (cx + 0.5 * w) as f32;
-        let mut y2 = (cy + 0.5 * h) as f32;
-        if x1.is_finite() && x2.is_finite() && x2 <= x1 {
-            let up = x1.next_up();
-            if up.is_finite() {
-                x2 = up;
-            } else {
-                x1 = x2.next_down();
-            }
-        }
-        if y1.is_finite() && y2.is_finite() && y2 <= y1 {
-            let up = y1.next_up();
-            if up.is_finite() {
-                y2 = up;
-            } else {
-                y1 = y2.next_down();
-            }
-        }
-        let recon = Box2D { x1, y1, x2, y2 };
-        if recon.is_valid() {
-            recon
-        } else {
-            finite_fallback_box()
-        }
+        bbox_from_state(&self.x)
     }
 
     /// Advance state and covariance by one time step (`dt = 1.0`).
@@ -82,12 +45,7 @@ impl KalmanBox {
         self.sanitize_state();
         let prev_x = self.x;
         let prev_p = self.p;
-        if self.x[6] + self.x[2] <= 0.0 {
-            self.x[6] = 0.0;
-        }
-        self.x[0] += self.x[4];
-        self.x[1] += self.x[5];
-        self.x[2] = (self.x[2] + self.x[6]).max(1e-12);
+        predict_state(&mut self.x);
 
         // Compute F * P * F^T + Q where F adds velocity indices (4,5,6) to (0,1,2).
         let mut fp = self.p;
@@ -208,22 +166,9 @@ impl KalmanBox {
             self.update(z_curr);
             return;
         }
-        let steps = gap as f64;
-        for step in 1..=gap {
+        for obs in observations(z_prev, z_curr, gap) {
             self.predict();
-            if step < gap {
-                let a = (step as f64) / steps;
-                let b = 1.0 - a;
-                let virt = Box2D {
-                    x1: (b * z_prev.x1 as f64 + a * z_curr.x1 as f64) as f32,
-                    y1: (b * z_prev.y1 as f64 + a * z_curr.y1 as f64) as f32,
-                    x2: (b * z_prev.x2 as f64 + a * z_curr.x2 as f64) as f32,
-                    y2: (b * z_prev.y2 as f64 + a * z_curr.y2 as f64) as f32,
-                };
-                self.update(virt);
-            } else {
-                self.update(z_curr);
-            }
+            self.update(obs);
         }
     }
 }
@@ -296,4 +241,239 @@ pub fn ocm_direction_cost(prev_obs: Box2D, curr_obs: Box2D, last_dir: (f64, f64)
     let cos_sim = ((dx * last_dir.0 + dy * last_dir.1) / (n1 * n2)).clamp(-1.0, 1.0);
     // Maps cosine similarity [+1, -1] to angle difference [0, pi] normalized to [0, 1].
     libm::acos(cos_sim) / core::f64::consts::PI
+}
+
+#[inline]
+fn bbox_from_state(x: &[f64; 7]) -> Box2D {
+    let cx = x[0];
+    let cy = x[1];
+    let s = x[2].max(1e-12);
+    let r = x[3].max(1e-12);
+    if !(cx.is_finite() && cy.is_finite() && s.is_finite() && r.is_finite()) {
+        return finite_fallback_box();
+    }
+    let w = libm::sqrt(s * r);
+    let h = libm::sqrt(s / r);
+    if !(w.is_finite() && h.is_finite()) {
+        return finite_fallback_box();
+    }
+    let mut x1 = (cx - 0.5 * w) as f32;
+    let mut y1 = (cy - 0.5 * h) as f32;
+    let mut x2 = (cx + 0.5 * w) as f32;
+    let mut y2 = (cy + 0.5 * h) as f32;
+    if x1.is_finite() && x2.is_finite() && x2 <= x1 {
+        let up = x1.next_up();
+        if up.is_finite() {
+            x2 = up;
+        } else {
+            x1 = x2.next_down();
+        }
+    }
+    if y1.is_finite() && y2.is_finite() && y2 <= y1 {
+        let up = y1.next_up();
+        if up.is_finite() {
+            y2 = up;
+        } else {
+            y1 = y2.next_down();
+        }
+    }
+    let recon = Box2D { x1, y1, x2, y2 };
+    if recon.is_valid() {
+        recon
+    } else {
+        finite_fallback_box()
+    }
+}
+
+#[inline]
+fn predict_state(x: &mut [f64; 7]) {
+    if x[6] + x[2] <= 0.0 {
+        x[6] = 0.0;
+    }
+    x[0] += x[4];
+    x[1] += x[5];
+    x[2] = (x[2] + x[6]).max(1e-12);
+}
+
+fn observations(z_prev: Box2D, z_curr: Box2D, gap: u16) -> impl Iterator<Item = Box2D> {
+    let steps = gap as f64;
+    (1..=gap).map(move |step| {
+        if step < gap {
+            let a = (step as f64) / steps;
+            let b = 1.0 - a;
+            Box2D {
+                x1: (b * z_prev.x1 as f64 + a * z_curr.x1 as f64) as f32,
+                y1: (b * z_prev.y1 as f64 + a * z_curr.y1 as f64) as f32,
+                x2: (b * z_prev.x2 as f64 + a * z_curr.x2 as f64) as f32,
+                y2: (b * z_prev.y2 as f64 + a * z_curr.y2 as f64) as f32,
+            }
+        } else {
+            z_curr
+        }
+    })
+}
+
+// The tracker always starts with diagonal P. Its transition and measurement
+// matrices never couple different axes. The two centre axes even share the
+// same noise, so one covariance block serves both. Public KalmanBox still
+// supports arbitrary, caller-supplied cross-covariances.
+#[derive(Clone, Copy)]
+struct AxisCov {
+    pos: f64,
+    cross: f64,
+    vel: f64,
+}
+
+impl AxisCov {
+    const INITIAL: Self = Self {
+        pos: 10.0,
+        cross: 0.0,
+        vel: 1000.0,
+    };
+
+    #[inline]
+    fn predict(&mut self, noise: f64) {
+        let pos = self.pos + self.cross;
+        self.cross += self.vel;
+        self.pos = pos + self.cross + 1.0;
+        self.vel += noise;
+    }
+
+    #[inline]
+    fn correct(&mut self, noise: f64) -> (f64, f64) {
+        let Self { pos, cross, vel } = *self;
+        let inv = 1.0 / (pos + noise);
+        let k = pos * inv;
+        let l = cross * inv;
+        // Joseph form, including both off-diagonal entries before averaging.
+        // Preserve the dense filter's operation order and rounding.
+        let ap00 = pos - k * pos;
+        let ap10 = cross - l * pos;
+        self.pos = ap00 - ap00 * k + noise * k * k;
+        self.vel = (vel - l * cross) - ap10 * l + noise * l * l;
+        let xy = (cross - k * cross) - ap00 * l + noise * k * l;
+        let yx = ap10 - ap10 * k + noise * l * k;
+        self.cross = 0.5 * (yx + xy);
+        (k, l)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TrackFilter {
+    pub(crate) x: [f64; 7],
+    centre: AxisCov,
+    area: AxisCov,
+    ratio: f64,
+}
+
+impl TrackFilter {
+    pub(crate) const EMPTY: Self = Self {
+        x: [0.0; 7],
+        centre: AxisCov::INITIAL,
+        area: AxisCov::INITIAL,
+        ratio: 10.0,
+    };
+
+    pub(crate) fn init(bbox: Box2D) -> Self {
+        let (u, v, s, r) = bbox.to_uysr_f64();
+        Self {
+            x: [u, v, s, r, 0.0, 0.0, 0.0],
+            ..Self::EMPTY
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bbox(&self) -> Box2D {
+        bbox_from_state(&self.x)
+    }
+
+    #[inline]
+    pub(crate) fn predict(&mut self) {
+        predict_state(&mut self.x);
+        self.centre.predict(0.01);
+        self.area.predict(0.0001);
+        self.ratio += 1.0;
+    }
+
+    // Only validated f32 detections and their f64-interpolated observations
+    // enter this private filter. Covariances depend only on the frame gaps.
+    #[inline]
+    pub(crate) fn update(&mut self, bbox: Box2D) {
+        let (u, v, s, r) = bbox.to_uysr_f64();
+        let (k, l) = self.centre.correct(1.0);
+        let (ks, ls) = self.area.correct(10.0);
+        let kr = self.ratio * (1.0 / (self.ratio + 10.0));
+        let ap = self.ratio - kr * self.ratio;
+        self.ratio = ap - ap * kr + 10.0 * kr * kr;
+        let x = &mut self.x;
+        let du = u - x[0];
+        let dv = v - x[1];
+        let ds = s - x[2];
+        x[0] += k * du;
+        x[1] += k * dv;
+        x[2] = (x[2] + ks * ds).max(1e-12);
+        x[3] = (x[3] + kr * (r - x[3])).max(1e-12);
+        x[4] += l * du;
+        x[5] += l * dv;
+        x[6] += ls * ds;
+    }
+
+    pub(crate) fn apply_virtual_trajectory(&mut self, prev: Box2D, curr: Box2D, gap: u16) {
+        debug_assert!(gap > 1);
+        for obs in observations(prev, curr, gap) {
+            self.predict();
+            self.update(obs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_blocks_match_dense_joseph_through_misses_and_replay() {
+        let mut prev = Box2D {
+            x1: -12.,
+            y1: 8.,
+            x2: 37.,
+            y2: 21.,
+        };
+        let mut dense = KalmanBox::init(prev);
+        let mut compact = TrackFilter::init(prev);
+        for i in 1..=512 {
+            let x = (i * 37 % 127) as f32;
+            let y = (i * 13 % 211) as f32;
+            let obs = Box2D {
+                x1: x,
+                y1: y,
+                x2: if i % 17 == 0 { x.next_up() } else { x + 32. },
+                y2: y + 19.,
+            };
+            if i % 11 == 0 {
+                dense.apply_virtual_trajectory(prev, obs, 7);
+                compact.apply_virtual_trajectory(prev, obs, 7);
+            } else {
+                dense.predict();
+                compact.predict();
+                if i % 5 != 0 {
+                    dense.update(obs);
+                    compact.update(obs);
+                }
+            }
+            assert_eq!(dense.x, compact.x);
+            assert_eq!(dense.bbox(), compact.bbox());
+            for (j, p) in [compact.centre, compact.centre, compact.area]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    [dense.p[j][j], dense.p[j][j + 4], dense.p[j + 4][j + 4]],
+                    [p.pos, p.cross, p.vel]
+                );
+            }
+            assert_eq!(dense.p[3][3], compact.ratio);
+            prev = obs;
+        }
+    }
 }

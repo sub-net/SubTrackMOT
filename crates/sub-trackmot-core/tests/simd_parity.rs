@@ -220,3 +220,86 @@ fn jv_argmin_slack_rejects_short_visited() {
     let visited = [false];
     let _ = sub_trackmot_core::simd::jv_argmin_slack(&min_slack, &visited);
 }
+
+#[test]
+fn packed_costs_keep_row_stride_and_extreme_coordinate_fallback() {
+    let tracks = boxes(5, 5);
+    for cols in [257, 261, 265, 273, 529] {
+        let mut dets = boxes(cols, 9);
+        dets[7] = Box2D {
+            x1: 1e20,
+            y1: 1e20,
+            x2: 1e20f32.next_up(),
+            y2: 1e20f32.next_up(),
+        };
+        for metric in [CostMetric::IoU, CostMetric::GIoU, CostMetric::DIoU] {
+            let mut actual = vec![-1.; tracks.len() * cols + 1];
+            let mut expected = actual.clone();
+            compute_cost_matrix_into(&tracks, &dets, metric, &mut actual).unwrap();
+            compute_cost_matrix_scalar(&tracks, &dets, metric, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn dense_jv_matches_streamed_search_on_conflicts_and_forbidden_edges() {
+    let mut dense = JvWorkspace::<65, 65>::new();
+    let mut streamed = JvWorkspace::<65, 65>::new();
+    let mut seed = 43_u32;
+    for cols in [7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65] {
+        for rows in [3, 17, 65] {
+            let costs: Vec<_> = (0..rows * cols)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if i < cols {
+                        return f64::NEG_INFINITY;
+                    }
+                    match seed >> 28 {
+                        0 => f64::NAN,
+                        1 => f64::INFINITY,
+                        2 => f64::NEG_INFINITY,
+                        n => (n % 7) as f64 - 2.,
+                    }
+                })
+                .collect();
+            let (mut rm, mut cm) = (vec![-1; rows], vec![-1; cols]);
+            let (mut ref_rm, mut ref_cm) = (rm.clone(), cm.clone());
+            let total = dense
+                .solve(&costs, rows, cols, 2., &mut rm, &mut cm)
+                .unwrap();
+            let expected = streamed
+                .solve_with_rows(
+                    rows,
+                    cols,
+                    2.,
+                    |i, row| row.copy_from_slice(&costs[i * cols..(i + 1) * cols]),
+                    &mut ref_rm,
+                    &mut ref_cm,
+                )
+                .unwrap();
+            assert_eq!(
+                (rm, cm, total.to_bits()),
+                (ref_rm, ref_cm, expected.to_bits())
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_finite_cost_in_vector_or_tail_leaves_matches_untouched() {
+    use sub_trackmot_core::{TrackError, MAX_JV_ABS_COST};
+    let mut ws = JvWorkspace::<1, 17>::new();
+    for index in 0..17 {
+        let mut costs = [f64::NEG_INFINITY; 17];
+        costs[index] = -MAX_JV_ABS_COST.next_up();
+        let mut rm = [42];
+        let mut cm = [99; 17];
+        assert_eq!(
+            ws.solve(&costs, 1, 17, 0.5, &mut rm, &mut cm),
+            Err(TrackError::InvalidArgument)
+        );
+        assert_eq!(rm, [42]);
+        assert_eq!(cm, [99; 17]);
+    }
+}

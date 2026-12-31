@@ -6,7 +6,7 @@
 //! - `x86_64` + `std`: runtime dispatch across AVX-512, GFNI, AVX2, SSE4.2, SSE4.1, SSE2
 //! - `x86_64` + `no_std`: compile-time `target_feature`, gated on `sse2` so
 //!   soft-float `x86_64-unknown-none` still builds
-//! - `aarch64`: NEON when `target_feature = "neon"`
+//! - `aarch64`: runtime NEON detection under `std`, compile-time otherwise
 //! - `wasm32`: `simd128` when that feature is enabled
 //!
 //! Every kernel stays bit-exact with the scalar reference.
@@ -40,9 +40,13 @@ pub fn simd_backend_name() -> &'static str {
             "sse2"
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
     {
-        "neon"
+        if detect_cost_backend() == SimdBackend::Neon {
+            "neon"
+        } else {
+            "scalar"
+        }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -50,7 +54,7 @@ pub fn simd_backend_name() -> &'static str {
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")),
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -242,8 +246,12 @@ fn detect_cost_backend() -> SimdBackend {
             }
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
     {
+        #[cfg(feature = "std")]
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return SimdBackend::Scalar;
+        }
         SimdBackend::Neon
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
@@ -252,7 +260,7 @@ fn detect_cost_backend() -> SimdBackend {
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")),
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -291,10 +299,12 @@ fn has_pclmul() -> bool {
 }
 
 #[inline]
-fn boxes_finite(boxes: &[Box2D]) -> bool {
-    boxes
-        .iter()
-        .all(|b| b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite())
+fn bounded(b: Box2D) -> bool {
+    // All differences and centre sums are <= 2e18 in magnitude. Even
+    // the sum of two squared differences fits comfortably in f32. NaNs
+    // and infinities fail this bound too. Use the original scalar f64
+    // fallback logic outside it, without duplicating geometry per vector.
+    b.x1.abs() <= 1e18 && b.x2.abs() <= 1e18 && b.y1.abs() <= 1e18 && b.y2.abs() <= 1e18
 }
 
 #[inline]
@@ -306,12 +316,7 @@ fn metric_cost_scalar(tb: Box2D, db: Box2D, metric: CostMetric) -> f64 {
     }
 }
 
-fn cost_matrix_scalar_finite(
-    tracks: &[Box2D],
-    dets: &[Box2D],
-    metric: CostMetric,
-    out_costs: &mut [f64],
-) {
+fn cost_matrix_scalar(tracks: &[Box2D], dets: &[Box2D], metric: CostMetric, out_costs: &mut [f64]) {
     let cols = dets.len();
     for (r, &tb) in tracks.iter().enumerate() {
         for (c, &db) in dets.iter().enumerate() {
@@ -334,7 +339,7 @@ pub fn crc32c_dispatch(bytes: &[u8]) -> u32 {
             return unsafe { x86::crc32c_sse42(bytes) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
     {
         #[cfg(feature = "std")]
         {
@@ -373,8 +378,9 @@ pub fn cost_matrix_soa(
     if cols == 0 || tracks.is_empty() {
         return Ok(());
     }
-    if cols > SOA_PACK || !boxes_finite(tracks) || !boxes_finite(dets) {
-        cost_matrix_scalar_finite(tracks, dets, metric, out_costs);
+    let backend = detect_cost_backend();
+    if backend == SimdBackend::Scalar || cols < 4 {
+        cost_matrix_scalar(tracks, dets, metric, out_costs);
         return Ok(());
     }
 
@@ -383,28 +389,45 @@ pub fn cost_matrix_soa(
     let mut x2 = [0.0f32; SOA_PACK];
     let mut y2 = [0.0f32; SOA_PACK];
     let mut area = [0.0f32; SOA_PACK];
-    for (i, d) in dets.iter().enumerate() {
-        x1[i] = d.x1;
-        y1[i] = d.y1;
-        x2[i] = d.x2;
-        y2[i] = d.y2;
-        area[i] = d.area();
-    }
-
-    let backend = detect_cost_backend();
-    for (r, &tb) in tracks.iter().enumerate() {
-        let row = &mut out_costs[r * cols..(r + 1) * cols];
-        cost_row_with_backend(
-            backend,
-            tb,
-            &x1[..cols],
-            &y1[..cols],
-            &x2[..cols],
-            &y2[..cols],
-            &area[..cols],
-            metric,
-            row,
-        );
+    for (block, pack) in dets.chunks(SOA_PACK).enumerate() {
+        let start = block * SOA_PACK;
+        let n = pack.len();
+        let mut safe_pack = true;
+        for (i, &d) in pack.iter().enumerate() {
+            safe_pack &= bounded(d);
+            x1[i] = d.x1;
+            y1[i] = d.y1;
+            x2[i] = d.x2;
+            y2[i] = d.y2;
+            area[i] = d.area();
+        }
+        // Short rows can still use the narrower kernels. SSE4.2 CPUs
+        // share the SSE2 float arithmetic, including the scalar tail.
+        let kernel = match backend {
+            SimdBackend::Avx512 if (8..16).contains(&n) && has_avx2() => SimdBackend::Avx2,
+            SimdBackend::Avx512 | SimdBackend::Avx2 if n < 8 => SimdBackend::Sse2,
+            _ => backend,
+        };
+        for (&tb, row) in tracks.iter().zip(out_costs[..need].chunks_exact_mut(cols)) {
+            let out = &mut row[start..start + n];
+            if !safe_pack || !bounded(tb) {
+                for (value, &db) in out.iter_mut().zip(pack) {
+                    *value = metric_cost_scalar(tb, db, metric);
+                }
+                continue;
+            }
+            cost_row_with_backend(
+                kernel,
+                tb,
+                &x1[..n],
+                &y1[..n],
+                &x2[..n],
+                &y2[..n],
+                &area[..n],
+                metric,
+                out,
+            );
+        }
     }
     Ok(())
 }
@@ -445,6 +468,14 @@ fn cost_row_with_backend(
     assert_eq!(x2.len(), out.len());
     assert_eq!(y2.len(), out.len());
     assert_eq!(area.len(), out.len());
+    let width = match backend {
+        SimdBackend::Avx512 => 16,
+        SimdBackend::Avx2 => 8,
+        _ => 4,
+    };
+    if out.len() < width {
+        return cost_row_scalar(tb, x1, y1, x2, y2, metric, out);
+    }
     match backend {
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         SimdBackend::Avx512 => {
@@ -467,9 +498,9 @@ fn cost_row_with_backend(
                 x86::cost_row_sse(tb, x1, y1, x2, y2, area, metric, out);
             }
         }
-        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
         SimdBackend::Neon => {
-            // SAFETY: NEON is enabled at compile time. Slices share `out.len()`.
+            // SAFETY: NEON detected or compiled in. Slices share `out.len()`.
             unsafe {
                 neon::cost_row_neon(tb, x1, y1, x2, y2, area, metric, out);
             }
@@ -515,7 +546,7 @@ pub fn jv_update_slack(
         SimdBackend::Avx512 => {
             // SAFETY: AVX-512 detected. All slices have equal length.
             unsafe {
-                x86::jv_update_slack_avx512(
+                x86::jv_update_slack_avx512::<false>(
                     costs_row,
                     visited,
                     u_cur,
@@ -559,9 +590,9 @@ pub fn jv_update_slack(
                 );
             }
         }
-        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
         SimdBackend::Neon => {
-            // SAFETY: NEON compiled in. All slices have equal length.
+            // SAFETY: NEON detected or compiled in. All slices have equal length.
             unsafe {
                 neon::jv_update_slack_neon(
                     costs_row,
@@ -665,17 +696,7 @@ pub fn joseph_rank_one(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, r: f64)
             x86::joseph_rank_one_sse2(p, gain, k, r);
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON compiled in.
-        unsafe {
-            neon::joseph_rank_one_neon(p, gain, k, r);
-        }
-    }
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     {
         joseph_rank_one_scalar(p, gain, k, r);
     }
@@ -700,119 +721,21 @@ pub fn joseph_rank_one_scalar(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, 
     *p = next;
 }
 
+// A partial tail overlaps the last full vector. Each lane writes a
+// deterministic result independent of the previous contents of the row.
 #[inline]
-fn lane_cost(
-    tb: Box2D,
-    _a_area: f32,
-    bx1: f32,
-    by1: f32,
-    bx2: f32,
-    by2: f32,
-    _b_area: f32,
-    metric: CostMetric,
-) -> f64 {
-    metric_cost_scalar(
-        tb,
-        Box2D {
-            x1: bx1,
-            y1: by1,
-            x2: bx2,
-            y2: by2,
-        },
-        metric,
-    )
-}
-
-#[inline]
-fn pair_f32_overflows(tb: Box2D, db: Box2D, metric: CostMetric) -> bool {
-    let iw = (tb.x2.min(db.x2) - tb.x1.max(db.x1)).max(0.0);
-    let ih = (tb.y2.min(db.y2) - tb.y1.max(db.y1)).max(0.0);
-    let inter = iw * ih;
-    let union = (tb.area() - inter) + db.area();
-    if !inter.is_finite() || !union.is_finite() {
-        return true;
-    }
-    match metric {
-        CostMetric::IoU | CostMetric::Mahalanobis3d => false,
-        CostMetric::GIoU => {
-            let cw = (tb.x2.max(db.x2) - tb.x1.min(db.x1)).max(0.0);
-            let ch = (tb.y2.max(db.y2) - tb.y1.min(db.y1)).max(0.0);
-            !(cw * ch).is_finite()
-        }
-        CostMetric::DIoU => {
-            let (ax, ay) = tb.center();
-            let (bx, by) = db.center();
-            let dx = ax - bx;
-            let dy = ay - by;
-            let rho2 = dx * dx + dy * dy;
-            let cw = (tb.x2.max(db.x2) - tb.x1.min(db.x1)).max(0.0);
-            let ch = (tb.y2.max(db.y2) - tb.y1.min(db.y1)).max(0.0);
-            let c2 = cw * cw + ch * ch;
-            !rho2.is_finite() || !c2.is_finite()
-        }
-    }
-}
-
-#[inline]
-fn repair_overflow_lanes(
-    tb: Box2D,
-    x1: &[f32],
-    y1: &[f32],
-    x2: &[f32],
-    y2: &[f32],
-    metric: CostMetric,
-    out: &mut [f64],
-    start: usize,
-    lanes: usize,
-    overflow_bits: u32,
-) {
-    if overflow_bits == 0 {
-        return;
-    }
-    for k in 0..lanes {
-        if overflow_bits & (1u32 << k) != 0 {
-            out[start + k] = lane_cost(
-                tb,
-                0.0,
-                x1[start + k],
-                y1[start + k],
-                x2[start + k],
-                y2[start + k],
-                0.0,
-                metric,
-            );
-        }
-    }
-}
-
-#[inline]
-fn chunk_overflow_bits(
-    tb: Box2D,
-    x1: &[f32],
-    y1: &[f32],
-    x2: &[f32],
-    y2: &[f32],
-    metric: CostMetric,
-    start: usize,
-    lanes: usize,
-) -> u32 {
-    let mut bits = 0u32;
-    for k in 0..lanes {
-        let db = Box2D {
-            x1: x1[start + k],
-            y1: y1[start + k],
-            x2: x2[start + k],
-            y2: y2[start + k],
-        };
-        if pair_f32_overflows(tb, db, metric) {
-            bits |= 1u32 << k;
-        }
-    }
-    bits
+fn vector_offsets<const LANES: usize>(len: usize) -> impl Iterator<Item = usize> {
+    assert!(len >= LANES);
+    (0..len)
+        .step_by(LANES)
+        .map(move |start| start.min(len - LANES))
 }
 
 // Cost kernels evaluate IoU/GIoU/DIoU with SIMD arithmetic across lanes, then
 // convert each `f32` metric to the same `f64` cost as the scalar path.
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) use x86::{invalid_costs, jv_update_slack_avx512, row_minimum};
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
@@ -911,67 +834,6 @@ mod x86 {
             i += 16;
         }
         unsafe { crc32c_finish_pclmul(x, &data[i..]) }
-    }
-
-    #[target_feature(enable = "sse2")]
-    unsafe fn finite4(v: __m128) -> __m128 {
-        let abs = _mm_and_ps(v, _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
-        _mm_cmple_ps(abs, _mm_set1_ps(f32::MAX))
-    }
-
-    #[target_feature(enable = "sse2")]
-    unsafe fn sse_chunk_overflow(
-        tb: Box2D,
-        a_area: f32,
-        bx1: __m128,
-        by1: __m128,
-        bx2: __m128,
-        by2: __m128,
-        b_area: __m128,
-        metric: CostMetric,
-    ) -> bool {
-        unsafe {
-            let ax1 = _mm_set1_ps(tb.x1);
-            let ay1 = _mm_set1_ps(tb.y1);
-            let ax2 = _mm_set1_ps(tb.x2);
-            let ay2 = _mm_set1_ps(tb.y2);
-            let aa = _mm_set1_ps(a_area);
-            let zero = _mm_setzero_ps();
-            let inter = _mm_mul_ps(
-                _mm_max_ps(_mm_sub_ps(_mm_min_ps(ax2, bx2), _mm_max_ps(ax1, bx1)), zero),
-                _mm_max_ps(_mm_sub_ps(_mm_min_ps(ay2, by2), _mm_max_ps(ay1, by1)), zero),
-            );
-            let union = _mm_add_ps(_mm_sub_ps(aa, inter), b_area);
-            let mut finite = _mm_and_ps(finite4(inter), finite4(union));
-            match metric {
-                CostMetric::GIoU => {
-                    let c_area = _mm_mul_ps(
-                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero),
-                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero),
-                    );
-                    finite = _mm_and_ps(finite, finite4(c_area));
-                }
-                CostMetric::DIoU => {
-                    let dx = _mm_sub_ps(
-                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ax1, ax2)),
-                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(bx1, bx2)),
-                    );
-                    let dy = _mm_sub_ps(
-                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ay1, ay2)),
-                        _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(by1, by2)),
-                    );
-                    let rho2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
-                    let cw =
-                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero);
-                    let ch =
-                        _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero);
-                    let c2 = _mm_add_ps(_mm_mul_ps(cw, cw), _mm_mul_ps(ch, ch));
-                    finite = _mm_and_ps(finite, _mm_and_ps(finite4(rho2), finite4(c2)));
-                }
-                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
-            }
-            _mm_movemask_ps(finite) != 0xF
-        }
     }
 
     #[target_feature(enable = "sse2")]
@@ -1106,8 +968,7 @@ mod x86 {
     ) {
         let a_area = tb.area();
         let n = out.len();
-        let mut i = 0usize;
-        while i + 4 <= n {
+        for i in vector_offsets::<4>(n) {
             // SAFETY: `i + 4 <= n` and every SoA slice has length `n`.
             unsafe {
                 let bx1 = _mm_loadu_ps(x1.as_ptr().add(i));
@@ -1117,93 +978,7 @@ mod x86 {
                 let ba = _mm_loadu_ps(area.as_ptr().add(i));
                 let m = metric_sse(tb, a_area, bx1, by1, bx2, by2, ba, metric);
                 store_cost4(m, metric, out, i);
-                if sse_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
-                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
-                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
-                }
             }
-            i += 4;
-        }
-        while i < n {
-            out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn finite8(v: __m256) -> __m256 {
-        let abs = _mm256_and_ps(v, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
-        _mm256_cmp_ps(abs, _mm256_set1_ps(f32::MAX), _CMP_LE_OS)
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn avx2_chunk_overflow(
-        tb: Box2D,
-        a_area: f32,
-        bx1: __m256,
-        by1: __m256,
-        bx2: __m256,
-        by2: __m256,
-        b_area: __m256,
-        metric: CostMetric,
-    ) -> bool {
-        unsafe {
-            let ax1 = _mm256_set1_ps(tb.x1);
-            let ay1 = _mm256_set1_ps(tb.y1);
-            let ax2 = _mm256_set1_ps(tb.x2);
-            let ay2 = _mm256_set1_ps(tb.y2);
-            let aa = _mm256_set1_ps(a_area);
-            let zero = _mm256_setzero_ps();
-            let inter = _mm256_mul_ps(
-                _mm256_max_ps(
-                    _mm256_sub_ps(_mm256_min_ps(ax2, bx2), _mm256_max_ps(ax1, bx1)),
-                    zero,
-                ),
-                _mm256_max_ps(
-                    _mm256_sub_ps(_mm256_min_ps(ay2, by2), _mm256_max_ps(ay1, by1)),
-                    zero,
-                ),
-            );
-            let union = _mm256_add_ps(_mm256_sub_ps(aa, inter), b_area);
-            let mut finite = _mm256_and_ps(finite8(inter), finite8(union));
-            match metric {
-                CostMetric::GIoU => {
-                    let c_area = _mm256_mul_ps(
-                        _mm256_max_ps(
-                            _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
-                            zero,
-                        ),
-                        _mm256_max_ps(
-                            _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
-                            zero,
-                        ),
-                    );
-                    finite = _mm256_and_ps(finite, finite8(c_area));
-                }
-                CostMetric::DIoU => {
-                    let dx = _mm256_sub_ps(
-                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ax1, ax2)),
-                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(bx1, bx2)),
-                    );
-                    let dy = _mm256_sub_ps(
-                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ay1, ay2)),
-                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(by1, by2)),
-                    );
-                    let rho2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-                    let cw = _mm256_max_ps(
-                        _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
-                        zero,
-                    );
-                    let ch = _mm256_max_ps(
-                        _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
-                        zero,
-                    );
-                    let c2 = _mm256_add_ps(_mm256_mul_ps(cw, cw), _mm256_mul_ps(ch, ch));
-                    finite = _mm256_and_ps(finite, _mm256_and_ps(finite8(rho2), finite8(c2)));
-                }
-                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
-            }
-            _mm256_movemask_ps(finite) != 0xFF
         }
     }
 
@@ -1249,13 +1024,12 @@ mod x86 {
     ) {
         let a_area = tb.area();
         let n = out.len();
-        let mut i = 0usize;
         let ax1 = _mm256_set1_ps(tb.x1);
         let ay1 = _mm256_set1_ps(tb.y1);
         let ax2 = _mm256_set1_ps(tb.x2);
         let ay2 = _mm256_set1_ps(tb.y2);
         let aa = _mm256_set1_ps(a_area);
-        while i + 8 <= n {
+        for i in vector_offsets::<8>(n) {
             // SAFETY: `i + 8 <= n` and every SoA slice has length `n`.
             unsafe {
                 let bx1 = _mm256_loadu_ps(x1.as_ptr().add(i));
@@ -1359,94 +1133,7 @@ mod x86 {
                 let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(cost, 1));
                 _mm256_storeu_pd(out.as_mut_ptr().add(i), lo);
                 _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), hi);
-                if avx2_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
-                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 8);
-                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 8, bits);
-                }
             }
-            i += 8;
-        }
-        while i < n {
-            out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    unsafe fn finite16(v: __m512) -> u16 {
-        // AVX-512F has no bitwise AND on `__m512` without DQ. Bound both signs.
-        _mm512_cmp_ps_mask(v, _mm512_set1_ps(f32::MAX), _CMP_LE_OS)
-            & _mm512_cmp_ps_mask(v, _mm512_set1_ps(-f32::MAX), _CMP_GE_OS)
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    unsafe fn avx512_chunk_overflow(
-        tb: Box2D,
-        a_area: f32,
-        bx1: __m512,
-        by1: __m512,
-        bx2: __m512,
-        by2: __m512,
-        b_area: __m512,
-        metric: CostMetric,
-    ) -> bool {
-        unsafe {
-            let ax1 = _mm512_set1_ps(tb.x1);
-            let ay1 = _mm512_set1_ps(tb.y1);
-            let ax2 = _mm512_set1_ps(tb.x2);
-            let ay2 = _mm512_set1_ps(tb.y2);
-            let aa = _mm512_set1_ps(a_area);
-            let zero = _mm512_setzero_ps();
-            let inter = _mm512_mul_ps(
-                _mm512_max_ps(
-                    _mm512_sub_ps(_mm512_min_ps(ax2, bx2), _mm512_max_ps(ax1, bx1)),
-                    zero,
-                ),
-                _mm512_max_ps(
-                    _mm512_sub_ps(_mm512_min_ps(ay2, by2), _mm512_max_ps(ay1, by1)),
-                    zero,
-                ),
-            );
-            let union = _mm512_add_ps(_mm512_sub_ps(aa, inter), b_area);
-            let mut finite = finite16(inter) & finite16(union);
-            match metric {
-                CostMetric::GIoU => {
-                    let c_area = _mm512_mul_ps(
-                        _mm512_max_ps(
-                            _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
-                            zero,
-                        ),
-                        _mm512_max_ps(
-                            _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
-                            zero,
-                        ),
-                    );
-                    finite &= finite16(c_area);
-                }
-                CostMetric::DIoU => {
-                    let dx = _mm512_sub_ps(
-                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ax1, ax2)),
-                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(bx1, bx2)),
-                    );
-                    let dy = _mm512_sub_ps(
-                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ay1, ay2)),
-                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(by1, by2)),
-                    );
-                    let rho2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
-                    let cw = _mm512_max_ps(
-                        _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
-                        zero,
-                    );
-                    let ch = _mm512_max_ps(
-                        _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
-                        zero,
-                    );
-                    let c2 = _mm512_add_ps(_mm512_mul_ps(cw, cw), _mm512_mul_ps(ch, ch));
-                    finite &= finite16(rho2) & finite16(c2);
-                }
-                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
-            }
-            finite != 0xFFFF
         }
     }
 
@@ -1463,13 +1150,12 @@ mod x86 {
     ) {
         let a_area = tb.area();
         let n = out.len();
-        let mut i = 0usize;
         let ax1 = _mm512_set1_ps(tb.x1);
         let ay1 = _mm512_set1_ps(tb.y1);
         let ax2 = _mm512_set1_ps(tb.x2);
         let ay2 = _mm512_set1_ps(tb.y2);
         let aa = _mm512_set1_ps(a_area);
-        while i + 16 <= n {
+        for i in vector_offsets::<16>(n) {
             // SAFETY: `i + 16 <= n` and every SoA slice has length `n`.
             unsafe {
                 let bx1 = _mm512_loadu_ps(x1.as_ptr().add(i));
@@ -1566,16 +1252,7 @@ mod x86 {
                 let hi = _mm512_cvtps_pd(_mm256_loadu_ps(lanes.as_ptr().add(8)));
                 _mm512_storeu_pd(out.as_mut_ptr().add(i), lo);
                 _mm512_storeu_pd(out.as_mut_ptr().add(i + 8), hi);
-                if avx512_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
-                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 16);
-                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 16, bits);
-                }
             }
-            i += 16;
-        }
-        while i < n {
-            out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
-            i += 1;
         }
     }
 
@@ -1685,7 +1362,79 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    pub unsafe fn jv_update_slack_avx512(
+    pub(crate) unsafe fn invalid_costs(costs: &[f64]) -> bool {
+        let (chunks, tail) = costs.as_chunks::<8>();
+        let limit = _mm512_set1_pd(crate::MAX_JV_ABS_COST);
+        let inf = _mm512_set1_pd(f64::INFINITY);
+        let mut invalid = 0;
+        for chunk in chunks {
+            // SAFETY: exactly eight values, no alignment required.
+            let vals = _mm512_abs_pd(unsafe { _mm512_loadu_pd(chunk.as_ptr()) });
+            invalid |= _mm512_cmp_pd_mask(vals, limit, _CMP_GT_OQ)
+                & _mm512_cmp_pd_mask(vals, inf, _CMP_LT_OQ);
+        }
+        invalid != 0
+            || tail
+                .iter()
+                .any(|c| c.is_finite() && c.abs() > crate::MAX_JV_ABS_COST)
+    }
+
+    // Reduce values first, then scan equality masks in increasing order.
+    // Reducing lane indices alone would break ties across vector boundaries.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn first_equal<const SKIP_VISITED: bool>(
+        values: &[f64],
+        visited: &[bool],
+        best: f64,
+    ) -> Option<usize> {
+        let target = _mm512_set1_pd(best);
+        let mut j = 0;
+        while j + 8 <= values.len() {
+            // SAFETY: a full block remains. If requested, visited has one byte per value.
+            unsafe {
+                let chunk = _mm512_loadu_pd(values.as_ptr().add(j));
+                let mut hits = _mm512_cmp_pd_mask(chunk, target, _CMP_EQ_OQ);
+                if SKIP_VISITED {
+                    let vis = _mm_loadl_epi64(visited.as_ptr().add(j).cast());
+                    hits &= _mm_cmpeq_epi8_mask(vis, _mm_setzero_si128()) as u8;
+                }
+                if hits != 0 {
+                    return Some(j + hits.trailing_zeros() as usize);
+                }
+            }
+            j += 8;
+        }
+        (j..values.len()).find(|&i| values[i] == best && (!SKIP_VISITED || !visited[i]))
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub(crate) unsafe fn row_minimum(row: &[f64], reject: f64) -> (Option<usize>, f64) {
+        let mut minima = _mm512_set1_pd(reject);
+        let (chunks, tail) = row.as_chunks::<8>();
+        for chunk in chunks {
+            // SAFETY: a full eight-element array, no alignment required.
+            let vals = unsafe { _mm512_loadu_pd(chunk.as_ptr()) };
+            // Ordered comparison excludes both -infinity and NaN.
+            let valid = _mm512_cmp_pd_mask(vals, _mm512_set1_pd(f64::NEG_INFINITY), _CMP_GT_OQ);
+            minima = _mm512_mask_min_pd(minima, valid, vals, minima);
+        }
+        let mut best = _mm512_reduce_min_pd(minima);
+        for &c in tail {
+            if c.is_finite() && c < best {
+                best = c;
+            }
+        }
+        if best < reject {
+            // SAFETY: no visited mask is used.
+            let col = unsafe { first_equal::<false>(row, &[], best) };
+            (col, best)
+        } else {
+            (None, reject)
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn jv_update_slack_avx512<const PICK: bool>(
         costs_row: &[f64],
         visited: &[bool],
         u_cur: f64,
@@ -1694,7 +1443,8 @@ mod x86 {
         prev_from_cur_row: i32,
         min_slack: &mut [f64],
         prev_col: &mut [i32],
-    ) {
+    ) -> (Option<usize>, f64) {
+        let mut minima = _mm512_set1_pd(f64::INFINITY);
         let n = costs_row.len();
         let mut j = 0usize;
         let vu = _mm512_set1_pd(u_cur);
@@ -1712,15 +1462,19 @@ mod x86 {
                 let exp = _mm512_and_si512(bits, exp_all);
                 let finite = _mm512_cmpneq_epi64_mask(exp, exp_all);
                 let vis = _mm_loadl_epi64(visited.as_ptr().add(j).cast());
-                let vis32 = _mm256_cvtepu8_epi32(vis);
-                let unvisited = _mm256_cmpeq_epi32_mask(vis32, _mm256_setzero_si256());
+                let unvisited = _mm_cmpeq_epi8_mask(vis, _mm_setzero_si128()) as u8;
                 let better = _mm512_cmp_pd_mask(cand, ms, _CMP_LT_OQ);
                 let mask = finite & unvisited & better;
+                if PICK {
+                    let next = _mm512_mask_mov_pd(ms, mask, cand);
+                    minima = _mm512_mask_min_pd(minima, unvisited, next, minima);
+                }
                 _mm512_mask_storeu_pd(min_slack.as_mut_ptr().add(j), mask, cand);
                 _mm256_mask_storeu_epi32(prev_col.as_mut_ptr().add(j), mask, prevv);
             }
             j += 8;
         }
+        let tail = j;
         while j < n {
             if !visited[j] {
                 let c = costs_row[j];
@@ -1734,6 +1488,22 @@ mod x86 {
             }
             j += 1;
         }
+        if PICK {
+            let mut best = _mm512_reduce_min_pd(minima);
+            for j in tail..n {
+                if !visited[j] && min_slack[j] < best {
+                    best = min_slack[j];
+                }
+            }
+            if best < f64::INFINITY {
+                // SAFETY: caller provides equal-length slack and visited slices.
+                return (
+                    unsafe { first_equal::<true>(min_slack, visited, best) },
+                    best,
+                );
+            }
+        }
+        (None, f64::INFINITY)
     }
 
     #[target_feature(enable = "sse2")]
@@ -1773,7 +1543,7 @@ mod x86 {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "neon")))]
 mod neon {
     use super::*;
     use core::arch::aarch64::*;
@@ -1794,65 +1564,6 @@ mod neon {
             i += 1;
         }
         !crc
-    }
-
-    #[target_feature(enable = "neon")]
-    unsafe fn finite4(v: float32x4_t) -> uint32x4_t {
-        vcleq_f32(vabsq_f32(v), vdupq_n_f32(f32::MAX))
-    }
-
-    #[target_feature(enable = "neon")]
-    unsafe fn neon_chunk_overflow(
-        tb: Box2D,
-        a_area: f32,
-        bx1: float32x4_t,
-        by1: float32x4_t,
-        bx2: float32x4_t,
-        by2: float32x4_t,
-        b_area: float32x4_t,
-        metric: CostMetric,
-    ) -> bool {
-        unsafe {
-            let ax1 = vdupq_n_f32(tb.x1);
-            let ay1 = vdupq_n_f32(tb.y1);
-            let ax2 = vdupq_n_f32(tb.x2);
-            let ay2 = vdupq_n_f32(tb.y2);
-            let aa = vdupq_n_f32(a_area);
-            let zero = vdupq_n_f32(0.0);
-            let inter = vmulq_f32(
-                vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
-                vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
-            );
-            let union = vaddq_f32(vsubq_f32(aa, inter), b_area);
-            let mut finite = vandq_u32(finite4(inter), finite4(union));
-            match metric {
-                CostMetric::GIoU => {
-                    let c_area = vmulq_f32(
-                        vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero),
-                        vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero),
-                    );
-                    finite = vandq_u32(finite, finite4(c_area));
-                }
-                CostMetric::DIoU => {
-                    let half = vdupq_n_f32(0.5);
-                    let dx = vsubq_f32(
-                        vmulq_f32(half, vaddq_f32(ax1, ax2)),
-                        vmulq_f32(half, vaddq_f32(bx1, bx2)),
-                    );
-                    let dy = vsubq_f32(
-                        vmulq_f32(half, vaddq_f32(ay1, ay2)),
-                        vmulq_f32(half, vaddq_f32(by1, by2)),
-                    );
-                    let rho2 = vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy));
-                    let cw = vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero);
-                    let ch = vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero);
-                    let c2 = vaddq_f32(vmulq_f32(cw, cw), vmulq_f32(ch, ch));
-                    finite = vandq_u32(finite, vandq_u32(finite4(rho2), finite4(c2)));
-                }
-                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
-            }
-            vminvq_u32(finite) != u32::MAX
-        }
     }
 
     #[target_feature(enable = "neon")]
@@ -1893,13 +1604,12 @@ mod neon {
     ) {
         let a_area = tb.area();
         let n = out.len();
-        let mut i = 0usize;
         let ax1 = vdupq_n_f32(tb.x1);
         let ay1 = vdupq_n_f32(tb.y1);
         let ax2 = vdupq_n_f32(tb.x2);
         let ay2 = vdupq_n_f32(tb.y2);
         let aa = vdupq_n_f32(a_area);
-        while i + 4 <= n {
+        for i in vector_offsets::<4>(n) {
             // SAFETY: `i + 4 <= n`. Unaligned NEON loads are allowed.
             unsafe {
                 let bx1 = vld1q_f32(x1.as_ptr().add(i));
@@ -1977,19 +1687,11 @@ mod neon {
                 out[i + 1] = lanes[1] as f64;
                 out[i + 2] = lanes[2] as f64;
                 out[i + 3] = lanes[3] as f64;
-                if neon_chunk_overflow(tb, a_area, bx1, by1, bx2, by2, ba, metric) {
-                    let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
-                    repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
-                }
             }
-            i += 4;
-        }
-        while i < n {
-            out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
-            i += 1;
         }
     }
 
+    #[target_feature(enable = "neon")]
     pub unsafe fn jv_update_slack_neon(
         costs_row: &[f64],
         visited: &[bool],
@@ -2006,9 +1708,9 @@ mod neon {
             // SAFETY: `j + 2 <= n`. Unaligned NEON loads are allowed.
             let vc = unsafe { vld1q_f64(costs_row.as_ptr().add(j)) };
             let vv = unsafe { vld1q_f64(v.as_ptr().add(j)) };
-            let vu = unsafe { vdupq_n_f64(u_cur) };
-            let vd = unsafe { vdupq_n_f64(d) };
-            let cand = unsafe { vaddq_f64(vd, vsubq_f64(vsubq_f64(vc, vu), vv)) };
+            let vu = vdupq_n_f64(u_cur);
+            let vd = vdupq_n_f64(d);
+            let cand = vaddq_f64(vd, vsubq_f64(vsubq_f64(vc, vu), vv));
             let mut tmp = [0.0f64; 2];
             // SAFETY: `tmp` holds 2 f64s.
             unsafe { vst1q_f64(tmp.as_mut_ptr(), cand) };
@@ -2039,10 +1741,6 @@ mod neon {
             j += 1;
         }
     }
-
-    pub unsafe fn joseph_rank_one_neon(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, r: f64) {
-        joseph_rank_one_scalar(p, gain, k, r);
-    }
 }
 
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
@@ -2062,13 +1760,12 @@ mod wasm {
     ) {
         let a_area = tb.area();
         let n = out.len();
-        let mut i = 0usize;
         let ax1 = f32x4_splat(tb.x1);
         let ay1 = f32x4_splat(tb.y1);
         let ax2 = f32x4_splat(tb.x2);
         let ay2 = f32x4_splat(tb.y2);
         let aa = f32x4_splat(a_area);
-        while i + 4 <= n {
+        for i in vector_offsets::<4>(n) {
             // SAFETY: `i + 4 <= n`. Unaligned SIMD loads are allowed.
             let (bx1, by1, bx2, by2, ba) = unsafe {
                 (
@@ -2150,50 +1847,6 @@ mod wasm {
             out[i + 1] = lanes[1] as f64;
             out[i + 2] = lanes[2] as f64;
             out[i + 3] = lanes[3] as f64;
-            let finite_inter = f32x4_le(f32x4_abs(inter), f32x4_splat(f32::MAX));
-            let finite_union = f32x4_le(f32x4_abs(union), f32x4_splat(f32::MAX));
-            let mut finite = v128_and(finite_inter, finite_union);
-            match metric {
-                CostMetric::GIoU => {
-                    let c_area = f32x4_mul(
-                        f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero),
-                        f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero),
-                    );
-                    finite = v128_and(finite, f32x4_le(f32x4_abs(c_area), f32x4_splat(f32::MAX)));
-                }
-                CostMetric::DIoU => {
-                    let half = f32x4_splat(0.5);
-                    let dx = f32x4_sub(
-                        f32x4_mul(half, f32x4_add(ax1, ax2)),
-                        f32x4_mul(half, f32x4_add(bx1, bx2)),
-                    );
-                    let dy = f32x4_sub(
-                        f32x4_mul(half, f32x4_add(ay1, ay2)),
-                        f32x4_mul(half, f32x4_add(by1, by2)),
-                    );
-                    let rho2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
-                    let cw = f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero);
-                    let ch = f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero);
-                    let c2 = f32x4_add(f32x4_mul(cw, cw), f32x4_mul(ch, ch));
-                    finite = v128_and(
-                        finite,
-                        v128_and(
-                            f32x4_le(f32x4_abs(rho2), f32x4_splat(f32::MAX)),
-                            f32x4_le(f32x4_abs(c2), f32x4_splat(f32::MAX)),
-                        ),
-                    );
-                }
-                CostMetric::IoU | CostMetric::Mahalanobis3d => {}
-            }
-            if u32x4_bitmask(finite) != 0xF {
-                let bits = chunk_overflow_bits(tb, x1, y1, x2, y2, metric, i, 4);
-                repair_overflow_lanes(tb, x1, y1, x2, y2, metric, out, i, 4, bits);
-            }
-            i += 4;
-        }
-        while i < n {
-            out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
-            i += 1;
         }
     }
 
