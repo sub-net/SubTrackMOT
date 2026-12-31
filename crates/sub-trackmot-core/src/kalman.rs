@@ -17,7 +17,7 @@ pub struct KalmanBox {
 impl KalmanBox {
     /// Initialize from an observed bounding box.
     pub fn init(bbox: Box2D) -> Self {
-        let (u, v, s, r) = bbox.to_uysr();
+        let (u, v, s, r) = bbox.to_uysr_f64();
         let mut p = [[0.0f64; 7]; 7];
         p[0][0] = 10.0;
         p[1][1] = 10.0;
@@ -27,7 +27,7 @@ impl KalmanBox {
         p[5][5] = 1000.0;
         p[6][6] = 1000.0;
         let mut kf = Self {
-            x: [u as f64, v as f64, s as f64, r as f64, 0.0, 0.0, 0.0],
+            x: [u, v, s, r, 0.0, 0.0, 0.0],
             p,
         };
         kf.sanitize_state();
@@ -39,8 +39,8 @@ impl KalmanBox {
     pub fn bbox(&self) -> Box2D {
         let cx = self.x[0];
         let cy = self.x[1];
-        let s = self.x[2].max(1e-6);
-        let r = self.x[3].max(1e-4);
+        let s = self.x[2].max(1e-12);
+        let r = self.x[3].max(1e-12);
         if !(cx.is_finite() && cy.is_finite() && s.is_finite() && r.is_finite()) {
             return finite_fallback_box();
         }
@@ -49,17 +49,28 @@ impl KalmanBox {
         if !(w.is_finite() && h.is_finite()) {
             return finite_fallback_box();
         }
-        let recon = Box2D {
-            x1: (cx - 0.5 * w) as f32,
-            y1: (cy - 0.5 * h) as f32,
-            x2: (cx + 0.5 * w) as f32,
-            y2: (cy + 0.5 * h) as f32,
-        };
-        if recon.x1.is_finite()
-            && recon.y1.is_finite()
-            && recon.x2.is_finite()
-            && recon.y2.is_finite()
-        {
+        let mut x1 = (cx - 0.5 * w) as f32;
+        let mut y1 = (cy - 0.5 * h) as f32;
+        let mut x2 = (cx + 0.5 * w) as f32;
+        let mut y2 = (cy + 0.5 * h) as f32;
+        if x1.is_finite() && x2.is_finite() && x2 <= x1 {
+            let up = x1.next_up();
+            if up.is_finite() {
+                x2 = up;
+            } else {
+                x1 = x2.next_down();
+            }
+        }
+        if y1.is_finite() && y2.is_finite() && y2 <= y1 {
+            let up = y1.next_up();
+            if up.is_finite() {
+                y2 = up;
+            } else {
+                y1 = y2.next_down();
+            }
+        }
+        let recon = Box2D { x1, y1, x2, y2 };
+        if recon.is_valid() {
             recon
         } else {
             finite_fallback_box()
@@ -76,7 +87,7 @@ impl KalmanBox {
         }
         self.x[0] += self.x[4];
         self.x[1] += self.x[5];
-        self.x[2] = (self.x[2] + self.x[6]).max(1e-6);
+        self.x[2] = (self.x[2] + self.x[6]).max(1e-12);
 
         // Compute F * P * F^T + Q where F adds velocity indices (4,5,6) to (0,1,2).
         let mut fp = self.p;
@@ -119,8 +130,8 @@ impl KalmanBox {
         }
         let prev_x = self.x;
         let prev_p = self.p;
-        let (u, v, s, r) = bbox.to_uysr();
-        let z = [u as f64, v as f64, s as f64, r as f64];
+        let (u, v, s, r) = bbox.to_uysr_f64();
+        let z = [u, v, s, r];
         if !z.iter().all(|comp| comp.is_finite()) {
             return;
         }
@@ -145,8 +156,8 @@ impl KalmanBox {
             joseph_update(&mut self.p, &gain, k, r_diag[k]);
             symmetrize_cov(&mut self.p);
         }
-        self.x[2] = self.x[2].max(1e-6);
-        self.x[3] = self.x[3].max(1e-4);
+        self.x[2] = self.x[2].max(1e-12);
+        self.x[3] = self.x[3].max(1e-12);
         if !state_finite(&self.x) || !cov_finite(&self.p) {
             self.x = prev_x;
             self.p = prev_p;

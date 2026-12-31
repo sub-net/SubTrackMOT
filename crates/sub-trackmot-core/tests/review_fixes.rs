@@ -3,7 +3,7 @@ use sub_trackmot_core::{
     decode_stm1_frame, detection_is_valid, diou, encode_stm1_frame, giou, iou, Box2D, Box3D,
     CostMetric, Detection, FixedTracker, JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError,
     TrackSnapshot, TrackState, TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES,
-    MAX_JV_ABS_COST, STM1_VERSION, TRAILER_BYTES,
+    MAX_JV_ABS_COST, STM1_VERSION, TRACK_RECORD_2D_BYTES, TRAILER_BYTES,
 };
 
 fn empty_snap() -> TrackSnapshot {
@@ -1154,4 +1154,115 @@ fn overlapping_boxes_33_use_jv_assignment() {
     for id in first_ids {
         assert!(out.iter().any(|s| s.track_id == id));
     }
+}
+
+fn encode_track_snapshot(snap: &TrackSnapshot) {
+    let mut body = [0u8; TRACK_RECORD_2D_BYTES];
+    body[0..8].copy_from_slice(&snap.track_id.to_le_bytes());
+    body[8..12].copy_from_slice(&snap.bbox.x1.to_le_bytes());
+    body[12..16].copy_from_slice(&snap.bbox.y1.to_le_bytes());
+    body[16..20].copy_from_slice(&snap.bbox.x2.to_le_bytes());
+    body[20..24].copy_from_slice(&snap.bbox.y2.to_le_bytes());
+    body[24..28].copy_from_slice(&snap.vx_px_s.to_le_bytes());
+    body[28..32].copy_from_slice(&snap.vy_px_s.to_le_bytes());
+    body[32..36].copy_from_slice(&snap.score.to_le_bytes());
+    body[36..40].copy_from_slice(&snap.class_id.to_le_bytes());
+    body[40..42].copy_from_slice(&snap.age_frames.to_le_bytes());
+    body[42..44].copy_from_slice(&snap.hits.to_le_bytes());
+    body[44..46].copy_from_slice(&snap.time_since_update.to_le_bytes());
+    body[46] = snap.state as u8;
+    body[47] = 0;
+    let hdr = StmHeader {
+        version: STM1_VERSION,
+        mode: TrackerMode::ByteTrack,
+        cost_metric: CostMetric::IoU,
+        flags: 0,
+        frame_index: 1,
+        timestamp_us: 1,
+        img_width_px: 4096,
+        img_height_px: 4096,
+        record_count: 1,
+        record_kind: RecordKind::Tracks,
+        payload_len: TRACK_RECORD_2D_BYTES as u32,
+    };
+    let mut frame = [0u8; HEADER_BYTES + TRACK_RECORD_2D_BYTES + TRAILER_BYTES];
+    let n = encode_stm1_frame(&hdr, &body, &mut frame).expect("STM1 encode");
+    decode_stm1_frame(&frame[..n]).expect("STM1 decode");
+}
+
+fn thin_ulp() -> f32 {
+    3000.0f32.next_up()
+}
+
+fn assert_thin_box_roundtrip(bbox: Box2D) {
+    assert!(bbox.is_valid(), "thin box {bbox:?} must pass is_valid");
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig::default());
+    let mut out = [empty_snap(); 4];
+    let det = [Detection {
+        bbox,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&det, false, &mut out), 1);
+    assert!(out[0].bbox.x2 > out[0].bbox.x1);
+    assert!(out[0].bbox.y2 > out[0].bbox.y1);
+    assert!(out[0].bbox.is_valid());
+    encode_track_snapshot(&out[0]);
+    let id = out[0].track_id;
+    assert_eq!(tracker.update(&det, false, &mut out), 1);
+    assert_eq!(out[0].track_id, id);
+    assert_eq!(out[0].hits, 2);
+    assert_eq!(out[0].state, TrackState::Confirmed);
+    assert_eq!(tracker.active_tracks(&mut out), 1);
+    encode_track_snapshot(&out[0]);
+}
+
+#[test]
+fn thin_high_aspect_boxes_roundtrip_through_stm1() {
+    let ulp = thin_ulp();
+    assert_eq!(ulp.to_bits(), 3000.0f32.to_bits() + 1);
+    assert_thin_box_roundtrip(Box2D {
+        x1: 3000.0,
+        y1: 0.0,
+        x2: ulp,
+        y2: 1.0,
+    });
+    assert_thin_box_roundtrip(Box2D {
+        x1: 3000.0,
+        y1: 0.0,
+        x2: ulp,
+        y2: 100.0,
+    });
+    assert_thin_box_roundtrip(Box2D {
+        x1: 0.0,
+        y1: 3000.0,
+        x2: 1.0,
+        y2: ulp,
+    });
+}
+
+#[test]
+fn kalman_sub_ulp_width_bbox_stays_valid_and_encodes() {
+    let mut kf = KalmanBox::init(Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    kf.x = [1.0e9, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let bbox = kf.bbox();
+    assert!(bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1);
+    assert!(bbox.is_valid());
+    encode_track_snapshot(&TrackSnapshot {
+        track_id: 1,
+        bbox,
+        vx_px_s: 0.0,
+        vy_px_s: 0.0,
+        score: 0.9,
+        class_id: 0,
+        age_frames: 1,
+        hits: 1,
+        time_since_update: 0,
+        state: TrackState::Confirmed,
+    });
 }

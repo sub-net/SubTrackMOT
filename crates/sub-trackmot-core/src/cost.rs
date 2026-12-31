@@ -75,7 +75,40 @@ impl Box2D {
             return false;
         }
         let recon = Self::from_uysr(cx, cy, s, r);
-        recon.x1.is_finite() && recon.y1.is_finite() && recon.x2.is_finite() && recon.y2.is_finite()
+        if !(recon.x1.is_finite()
+            && recon.y1.is_finite()
+            && recon.x2.is_finite()
+            && recon.y2.is_finite())
+        {
+            return false;
+        }
+        let (cx64, cy64, s64, r64) = self.to_uysr_f64();
+        if !(cx64.is_finite()
+            && cy64.is_finite()
+            && s64.is_finite()
+            && r64.is_finite()
+            && s64 > 0.0
+            && r64 > 0.0)
+        {
+            return false;
+        }
+        let w64 = libm::sqrt(s64 * r64);
+        let h64 = libm::sqrt(s64 / r64);
+        if !(w64.is_finite() && h64.is_finite()) {
+            return false;
+        }
+        let recon64 = Self {
+            x1: (cx64 - 0.5 * w64) as f32,
+            y1: (cy64 - 0.5 * h64) as f32,
+            x2: (cx64 + 0.5 * w64) as f32,
+            y2: (cy64 + 0.5 * h64) as f32,
+        };
+        recon64.x1.is_finite()
+            && recon64.y1.is_finite()
+            && recon64.x2.is_finite()
+            && recon64.y2.is_finite()
+            && recon64.x2 > recon64.x1
+            && recon64.y2 > recon64.y1
     }
 
     /// Construct from `[cx, cy, area, aspect_ratio]`.
@@ -101,6 +134,16 @@ impl Box2D {
         let w = self.width().max(1e-4);
         let h = self.height().max(1e-4);
         (self.x1 + 0.5 * w, self.y1 + 0.5 * h, w * h, w / h)
+    }
+
+    /// Convert to `(cx, cy, area, aspect_ratio)` in `f64` without `f32` rounding.
+    #[inline]
+    pub(crate) fn to_uysr_f64(self) -> (f64, f64, f64, f64) {
+        let w = ((self.x2 as f64) - (self.x1 as f64)).max(1e-12);
+        let h = ((self.y2 as f64) - (self.y1 as f64)).max(1e-12);
+        let u = 0.5 * ((self.x1 as f64) + (self.x2 as f64));
+        let v = 0.5 * ((self.y1 as f64) + (self.y2 as f64));
+        (u, v, w * h, w / h)
     }
 }
 
