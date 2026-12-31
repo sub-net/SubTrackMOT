@@ -26,10 +26,12 @@ impl KalmanBox {
         p[4][4] = 1000.0;
         p[5][5] = 1000.0;
         p[6][6] = 1000.0;
-        Self {
+        let mut kf = Self {
             x: [u as f64, v as f64, s as f64, r as f64, 0.0, 0.0, 0.0],
             p,
-        }
+        };
+        kf.sanitize_state();
+        kf
     }
 
     /// Current estimated 2D bounding box.
@@ -39,18 +41,35 @@ impl KalmanBox {
         let cy = self.x[1];
         let s = self.x[2].max(1e-6);
         let r = self.x[3].max(1e-4);
+        if !(cx.is_finite() && cy.is_finite() && s.is_finite() && r.is_finite()) {
+            return finite_fallback_box();
+        }
         let w = libm::sqrt(s * r);
         let h = libm::sqrt(s / r);
-        Box2D {
+        if !(w.is_finite() && h.is_finite()) {
+            return finite_fallback_box();
+        }
+        let recon = Box2D {
             x1: (cx - 0.5 * w) as f32,
             y1: (cy - 0.5 * h) as f32,
             x2: (cx + 0.5 * w) as f32,
             y2: (cy + 0.5 * h) as f32,
+        };
+        if recon.x1.is_finite()
+            && recon.y1.is_finite()
+            && recon.x2.is_finite()
+            && recon.y2.is_finite()
+        {
+            recon
+        } else {
+            finite_fallback_box()
         }
     }
 
     /// Advance state and covariance by one time step (`dt = 1.0`).
     pub fn predict(&mut self) {
+        let prev_x = self.x;
+        let prev_p = self.p;
         if self.x[6] + self.x[2] <= 0.0 {
             self.x[6] = 0.0;
         }
@@ -80,12 +99,29 @@ impl KalmanBox {
         next[5][5] += 0.01;
         next[6][6] += 0.0001;
         self.p = next;
+        if !state_finite(&self.x) || !cov_finite(&self.p) {
+            self.x = prev_x;
+            self.p = prev_p;
+            self.sanitize_state();
+        }
     }
 
     /// Update state with a real bounding-box measurement `z = [u, v, s, r]`.
     pub fn update(&mut self, bbox: Box2D) {
+        if !bbox.x1.is_finite()
+            || !bbox.y1.is_finite()
+            || !bbox.x2.is_finite()
+            || !bbox.y2.is_finite()
+        {
+            return;
+        }
+        let prev_x = self.x;
+        let prev_p = self.p;
         let (u, v, s, r) = bbox.to_uysr();
         let z = [u as f64, v as f64, s as f64, r as f64];
+        if !z.iter().all(|comp| comp.is_finite()) {
+            return;
+        }
         // Measurement noise R diagonal: [1, 1, 10, 10].
         let r_diag = [1.0f64, 1.0, 10.0, 10.0];
 
@@ -109,6 +145,42 @@ impl KalmanBox {
         }
         self.x[2] = self.x[2].max(1.0);
         self.x[3] = self.x[3].max(1e-4);
+        if !state_finite(&self.x) || !cov_finite(&self.p) {
+            self.x = prev_x;
+            self.p = prev_p;
+            self.sanitize_state();
+        }
+    }
+
+    fn sanitize_state(&mut self) {
+        if !self.x[0].is_finite() {
+            self.x[0] = 0.0;
+        }
+        if !self.x[1].is_finite() {
+            self.x[1] = 0.0;
+        }
+        if !self.x[2].is_finite() {
+            self.x[2] = 1.0;
+        }
+        if !self.x[3].is_finite() {
+            self.x[3] = 1.0;
+        }
+        if !self.x[4].is_finite() {
+            self.x[4] = 0.0;
+        }
+        if !self.x[5].is_finite() {
+            self.x[5] = 0.0;
+        }
+        if !self.x[6].is_finite() {
+            self.x[6] = 0.0;
+        }
+        for (i, row) in self.p.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                if !slot.is_finite() {
+                    *slot = if i == j { 10.0 } else { 0.0 };
+                }
+            }
+        }
     }
 
     /// OC-SORT Observation-Centric Online Smoothing (OOS): replay a linear virtual
@@ -141,6 +213,23 @@ impl KalmanBox {
             }
         }
     }
+}
+
+fn finite_fallback_box() -> Box2D {
+    Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0,
+        y2: 1.0,
+    }
+}
+
+fn state_finite(x: &[f64; 7]) -> bool {
+    x.iter().all(|v| v.is_finite())
+}
+
+fn cov_finite(p: &[[f64; 7]; 7]) -> bool {
+    p.iter().all(|row| row.iter().all(|v| v.is_finite()))
 }
 
 fn joseph_update(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, r: f64) {

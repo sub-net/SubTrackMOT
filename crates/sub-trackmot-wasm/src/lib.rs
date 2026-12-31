@@ -64,11 +64,11 @@ impl TrackerWasm {
         }
         let mut dets = Vec::with_capacity(n_dets);
         for c in flat_dets.as_chunks::<6>().0 {
-            if !c[5].is_finite() || c[5] < 0.0 || c[5] > (u32::MAX as f32) {
+            let Some(class_id) = class_id_from_f32(c[5]) else {
                 return Err(JsValue::from_str(
                     "class_id must be a finite non-negative value",
                 ));
-            }
+            };
             dets.push(Detection {
                 bbox: Box2D {
                     x1: c[0],
@@ -77,7 +77,7 @@ impl TrackerWasm {
                     y2: c[3],
                 },
                 score: c[4],
-                class_id: c[5] as u32,
+                class_id,
             });
         }
         let mut snaps = vec![
@@ -128,6 +128,16 @@ impl TrackerWasm {
     }
 }
 
+/// Parse a WASM `class_id` float. Compare in `f64` so `4294967296` cannot pass
+/// after `u32::MAX as f32` rounds up, then saturate on the `u32` cast.
+fn class_id_from_f32(val: f32) -> Option<u32> {
+    if !val.is_finite() || val < 0.0 || (val as f64) > (u32::MAX as f64) {
+        None
+    } else {
+        Some(val as u32)
+    }
+}
+
 /// Solve rectangular linear assignment with implicit rejection and return `row_match` (`Int32Array`).
 #[wasm_bindgen]
 pub fn solve_rect_jv_f64(
@@ -152,4 +162,20 @@ pub fn solve_rect_jv_f64(
     solve_rect_jv(costs, r, c, reject_cost, &mut rm, &mut cm)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(Int32Array::from(rm.as_slice()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::class_id_from_f32;
+
+    #[test]
+    fn class_id_rejects_u32_overflow_after_f32_round() {
+        assert_eq!(class_id_from_f32(0.0), Some(0));
+        assert_eq!(class_id_from_f32(7.0), Some(7));
+        assert_eq!(class_id_from_f32(4_294_967_040.0), Some(4_294_967_040));
+        assert_eq!(class_id_from_f32(4_294_967_296.0), None);
+        assert_eq!(class_id_from_f32(-1.0), None);
+        assert_eq!(class_id_from_f32(f32::NAN), None);
+        assert_eq!(class_id_from_f32(f32::INFINITY), None);
+    }
 }

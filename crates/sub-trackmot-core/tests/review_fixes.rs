@@ -371,6 +371,145 @@ fn zero_extent_extreme_aspect_boxes_are_rejected() {
 }
 
 #[test]
+fn overflow_center_boxes_fail_is_valid_and_do_not_spawn() {
+    let line = Box2D {
+        x1: 2.0e38,
+        y1: 0.0,
+        x2: 2.0e38,
+        y2: 10.0,
+    };
+    let point = Box2D {
+        x1: 2.0e38,
+        y1: 2.0e38,
+        x2: 2.0e38,
+        y2: 2.0e38,
+    };
+    assert!(!line.is_valid());
+    assert!(!point.is_valid());
+    assert!(!(line.x1 + line.x2).is_finite());
+    assert!(!(point.x1 + point.x2).is_finite());
+    assert!(!(point.y1 + point.y2).is_finite());
+
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 8];
+    let dets = [
+        Detection {
+            bbox: line,
+            score: 0.9,
+            class_id: 0,
+        },
+        Detection {
+            bbox: point,
+            score: 0.9,
+            class_id: 0,
+        },
+    ];
+    assert_eq!(tracker.update(&dets, false, &mut out), 0);
+    assert_eq!(tracker.active_tracks(&mut out), 0);
+}
+
+#[test]
+fn disjoint_collinear_degenerate_giou_cost_is_one_and_does_not_associate() {
+    let a = Box2D {
+        x1: 10.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    };
+    let b = Box2D {
+        x1: 10.0,
+        y1: 100.0,
+        x2: 10.0,
+        y2: 100.0,
+    };
+    assert!(a.is_valid());
+    assert!(b.is_valid());
+    assert_eq!(giou(a, b), -1.0);
+    let cost = 0.5 * (1.0 - giou(a, b) as f64);
+    assert_eq!(cost, 1.0);
+
+    let tracks = [a];
+    let dets = [b; 17];
+    let mut simd = [0.0f64; 17];
+    let mut scalar = [0.0f64; 17];
+    compute_cost_matrix_into(&tracks, &dets, CostMetric::GIoU, &mut simd).unwrap();
+    compute_cost_matrix_scalar(&tracks, &dets, CostMetric::GIoU, &mut scalar).unwrap();
+    assert_eq!(simd, scalar);
+    for (i, (simd_cost, scalar_cost)) in simd.iter().zip(scalar.iter()).enumerate() {
+        assert_eq!(*simd_cost, 1.0, "simd GIoU cost at lane {i}");
+        assert_eq!(*scalar_cost, 1.0, "scalar GIoU cost at lane {i}");
+    }
+
+    let mut ws = JvWorkspace::<4, 4>::new();
+    let mut rm = [-1i32; 4];
+    let mut cm = [-1i32; 4];
+    ws.solve(&scalar[..1], 1, 1, 0.8, &mut rm[..1], &mut cm[..1])
+        .unwrap();
+    assert_eq!(rm[0], -1, "GIoU cost 1.0 must reject at default threshold");
+    assert_eq!(cm[0], -1);
+
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        cost_metric: CostMetric::GIoU,
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        match_cost_thresh: 0.8,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 4];
+    let both = [
+        Detection {
+            bbox: a,
+            score: 0.9,
+            class_id: 0,
+        },
+        Detection {
+            bbox: b,
+            score: 0.9,
+            class_id: 0,
+        },
+    ];
+    assert_eq!(tracker.update(&both, false, &mut out), 2);
+}
+
+#[test]
+fn kalman_nonfinite_state_never_emits_infinite_corners() {
+    let mut kf = KalmanBox::init(Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    kf.x[0] = f64::INFINITY;
+    kf.x[4] = f64::INFINITY;
+    kf.predict();
+    let after_predict = kf.bbox();
+    assert!(
+        after_predict.x1.is_finite()
+            && after_predict.y1.is_finite()
+            && after_predict.x2.is_finite()
+            && after_predict.y2.is_finite()
+    );
+    kf.update(Box2D {
+        x1: f32::NAN,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    let after_update = kf.bbox();
+    assert!(
+        after_update.x1.is_finite()
+            && after_update.y1.is_finite()
+            && after_update.x2.is_finite()
+            && after_update.y2.is_finite()
+    );
+    assert!(kf.x.iter().all(|v| v.is_finite()));
+}
+
+#[test]
 fn huge_square_self_iou_is_one_and_keeps_one_track() {
     let huge = Box2D {
         x1: 0.0,

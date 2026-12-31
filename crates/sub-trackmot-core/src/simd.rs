@@ -1042,7 +1042,12 @@ mod x86 {
                 );
                 let giou = _mm_sub_ps(base, _mm_div_ps(_mm_sub_ps(c_area, union), c_area));
                 let clamped = _mm_min_ps(_mm_max_ps(giou, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
-                _mm_or_ps(_mm_and_ps(usable, clamped), _mm_andnot_ps(usable, base))
+                let disjoint = _mm_or_ps(_mm_cmplt_ps(ix2, ix1), _mm_cmplt_ps(iy2, iy1));
+                let fallback = _mm_or_ps(
+                    _mm_and_ps(disjoint, _mm_set1_ps(-1.0)),
+                    _mm_andnot_ps(disjoint, base),
+                );
+                _mm_or_ps(_mm_and_ps(usable, clamped), _mm_andnot_ps(usable, fallback))
             }
             CostMetric::DIoU => {
                 let acx = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ax1, ax2));
@@ -1262,16 +1267,14 @@ mod x86 {
                 let m = match metric {
                     CostMetric::IoU | CostMetric::Mahalanobis3d => base,
                     CostMetric::GIoU => {
+                        let ix1 = _mm256_max_ps(ax1, bx1);
+                        let iy1 = _mm256_max_ps(ay1, by1);
+                        let ix2 = _mm256_min_ps(ax2, bx2);
+                        let iy2 = _mm256_min_ps(ay2, by2);
                         let zero = _mm256_setzero_ps();
                         let inter = _mm256_mul_ps(
-                            _mm256_max_ps(
-                                _mm256_sub_ps(_mm256_min_ps(ax2, bx2), _mm256_max_ps(ax1, bx1)),
-                                zero,
-                            ),
-                            _mm256_max_ps(
-                                _mm256_sub_ps(_mm256_min_ps(ay2, by2), _mm256_max_ps(ay1, by1)),
-                                zero,
-                            ),
+                            _mm256_max_ps(_mm256_sub_ps(ix2, ix1), zero),
+                            _mm256_max_ps(_mm256_sub_ps(iy2, iy1), zero),
                         );
                         let union = _mm256_add_ps(_mm256_sub_ps(aa, inter), ba);
                         let c_area = _mm256_mul_ps(
@@ -1296,9 +1299,17 @@ mod x86 {
                             _mm256_max_ps(giou, _mm256_set1_ps(-1.0)),
                             _mm256_set1_ps(1.0),
                         );
+                        let disjoint = _mm256_or_ps(
+                            _mm256_cmp_ps(ix2, ix1, _CMP_LT_OS),
+                            _mm256_cmp_ps(iy2, iy1, _CMP_LT_OS),
+                        );
+                        let fallback = _mm256_or_ps(
+                            _mm256_and_ps(disjoint, _mm256_set1_ps(-1.0)),
+                            _mm256_andnot_ps(disjoint, base),
+                        );
                         _mm256_or_ps(
                             _mm256_and_ps(usable, clamped),
-                            _mm256_andnot_ps(usable, base),
+                            _mm256_andnot_ps(usable, fallback),
                         )
                     }
                     CostMetric::DIoU => {
@@ -1485,6 +1496,10 @@ mod x86 {
                 let m = match metric {
                     CostMetric::IoU | CostMetric::Mahalanobis3d => base,
                     CostMetric::GIoU => {
+                        let ix1 = _mm512_max_ps(ax1, bx1);
+                        let iy1 = _mm512_max_ps(ay1, by1);
+                        let ix2 = _mm512_min_ps(ax2, bx2);
+                        let iy2 = _mm512_min_ps(ay2, by2);
                         let c_area = _mm512_mul_ps(
                             _mm512_max_ps(
                                 _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
@@ -1505,7 +1520,10 @@ mod x86 {
                             _mm512_max_ps(giou, _mm512_set1_ps(-1.0)),
                             _mm512_set1_ps(1.0),
                         );
-                        _mm512_mask_blend_ps(usable, base, gclamped)
+                        let disjoint = _mm512_cmp_ps_mask(ix2, ix1, _CMP_LT_OS)
+                            | _mm512_cmp_ps_mask(iy2, iy1, _CMP_LT_OS);
+                        let fallback = _mm512_mask_blend_ps(disjoint, base, _mm512_set1_ps(-1.0));
+                        _mm512_mask_blend_ps(usable, fallback, gclamped)
                     }
                     CostMetric::DIoU => {
                         let acx = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ax1, ax2));
@@ -1893,10 +1911,14 @@ mod neon {
                 let m = match metric {
                     CostMetric::IoU | CostMetric::Mahalanobis3d => base,
                     CostMetric::GIoU => {
+                        let ix1 = vmaxq_f32(ax1, bx1);
+                        let iy1 = vmaxq_f32(ay1, by1);
+                        let ix2 = vminq_f32(ax2, bx2);
+                        let iy2 = vminq_f32(ay2, by2);
                         let zero = vdupq_n_f32(0.0);
                         let inter = vmulq_f32(
-                            vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
-                            vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
+                            vmaxq_f32(vsubq_f32(ix2, ix1), zero),
+                            vmaxq_f32(vsubq_f32(iy2, iy1), zero),
                         );
                         let union = vaddq_f32(vsubq_f32(aa, inter), ba);
                         let c_area = vmulq_f32(
@@ -1910,7 +1932,9 @@ mod neon {
                         let giou = vsubq_f32(base, vdivq_f32(vsubq_f32(c_area, union), c_area));
                         let clamped =
                             vminq_f32(vmaxq_f32(giou, vdupq_n_f32(-1.0)), vdupq_n_f32(1.0));
-                        vbslq_f32(usable, clamped, base)
+                        let disjoint = vorrq_u32(vcltq_f32(ix2, ix1), vcltq_f32(iy2, iy1));
+                        let fallback = vbslq_f32(disjoint, vdupq_n_f32(-1.0), base);
+                        vbslq_f32(usable, clamped, fallback)
                     }
                     CostMetric::DIoU => {
                         let half = vdupq_n_f32(0.5);
@@ -2068,6 +2092,10 @@ mod wasm {
             let m = match metric {
                 CostMetric::IoU | CostMetric::Mahalanobis3d => base,
                 CostMetric::GIoU => {
+                    let ix1 = f32x4_max(ax1, bx1);
+                    let iy1 = f32x4_max(ay1, by1);
+                    let ix2 = f32x4_min(ax2, bx2);
+                    let iy2 = f32x4_min(ay2, by2);
                     let c_area = f32x4_mul(
                         f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero),
                         f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero),
@@ -2078,7 +2106,9 @@ mod wasm {
                     );
                     let giou = f32x4_sub(base, f32x4_div(f32x4_sub(c_area, union), c_area));
                     let gclamped = f32x4_min(f32x4_max(giou, f32x4_splat(-1.0)), f32x4_splat(1.0));
-                    v128_bitselect(gclamped, base, usable)
+                    let disjoint = v128_or(f32x4_lt(ix2, ix1), f32x4_lt(iy2, iy1));
+                    let fallback = v128_bitselect(f32x4_splat(-1.0), base, disjoint);
+                    v128_bitselect(gclamped, fallback, usable)
                 }
                 CostMetric::DIoU => {
                     let half = f32x4_splat(0.5);

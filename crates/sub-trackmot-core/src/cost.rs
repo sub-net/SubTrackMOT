@@ -52,10 +52,15 @@ impl Box2D {
         }
         let w = self.width();
         let h = self.height();
+        let (cx_c, cy_c) = self.center();
         let (cx, cy, s, r) = self.to_uysr();
         if !(w.is_finite()
             && h.is_finite()
             && (w * h).is_finite()
+            && (self.x1 + self.x2).is_finite()
+            && (self.y1 + self.y2).is_finite()
+            && cx_c.is_finite()
+            && cy_c.is_finite()
             && cx.is_finite()
             && cy.is_finite()
             && s.is_finite()
@@ -187,9 +192,40 @@ fn giou_f64(a: Box2D, b: Box2D) -> f32 {
     let ch = ((a.y2 as f64).max(b.y2 as f64) - (a.y1 as f64).min(b.y1 as f64)).max(0.0);
     let c_area = cw * ch;
     if c_area <= 1e-12 {
-        base as f32
+        giou_degenerate_f64(a, b, base) as f32
     } else {
         (base - (c_area - union) / c_area).clamp(-1.0, 1.0) as f32
+    }
+}
+
+#[inline]
+fn boxes_strictly_disjoint_f32(a: Box2D, b: Box2D) -> bool {
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = a.x2.min(b.x2);
+    let iy2 = a.y2.min(b.y2);
+    ix2 < ix1 || iy2 < iy1
+}
+
+#[inline]
+fn giou_degenerate_f32(a: Box2D, b: Box2D, base: f32) -> f32 {
+    if boxes_strictly_disjoint_f32(a, b) {
+        -1.0
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn giou_degenerate_f64(a: Box2D, b: Box2D, base: f64) -> f64 {
+    let ix1 = (a.x1 as f64).max(b.x1 as f64);
+    let iy1 = (a.y1 as f64).max(b.y1 as f64);
+    let ix2 = (a.x2 as f64).min(b.x2 as f64);
+    let iy2 = (a.y2 as f64).min(b.y2 as f64);
+    if ix2 < ix1 || iy2 < iy1 {
+        -1.0
+    } else {
+        base
     }
 }
 
@@ -237,7 +273,7 @@ pub fn giou(a: Box2D, b: Box2D) -> f32 {
         (inter / union).clamp(0.0, 1.0)
     };
     if c_area <= 1e-12 {
-        base
+        giou_degenerate_f32(a, b, base)
     } else {
         (base - (c_area - union) / c_area).clamp(-1.0, 1.0)
     }

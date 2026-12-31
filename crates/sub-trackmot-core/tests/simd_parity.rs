@@ -100,6 +100,32 @@ fn widely_separated_giou_diou_parity_17_detections() {
 }
 
 #[test]
+fn disjoint_collinear_degenerate_giou_parity() {
+    let a = Box2D {
+        x1: 10.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    };
+    let b = Box2D {
+        x1: 10.0,
+        y1: 100.0,
+        x2: 10.0,
+        y2: 100.0,
+    };
+    let tracks = [a];
+    let dets = [b; 17];
+    let mut simd = [0.0f64; 17];
+    let mut scalar = [0.0f64; 17];
+    compute_cost_matrix_into(&tracks, &dets, CostMetric::GIoU, &mut simd).unwrap();
+    compute_cost_matrix_scalar(&tracks, &dets, CostMetric::GIoU, &mut scalar).unwrap();
+    assert_eq!(simd, scalar, "disjoint collinear GIoU parity");
+    for (i, cost) in simd.iter().enumerate() {
+        assert_eq!(*cost, 1.0, "disjoint collinear GIoU cost at lane {i}");
+    }
+}
+
+#[test]
 fn crc32c_matches_scalar_across_lengths_and_unaligned_tails() {
     let mut buf = [0u8; 1024];
     for (i, b) in buf.iter_mut().enumerate() {
