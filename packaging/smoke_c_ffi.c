@@ -53,7 +53,7 @@ int main(void) {
     }
 
     rc = sub_trackmot_solve_jv(costs, 2, 3, 0.5, rm, cm, &total);
-    if (rc != SUB_TRACKMOT_OK || rm[0] != 0 || rm[1] != -1 || fabs(total - 0.7) > 1e-9) {
+    if (rc != SUB_TRACKMOT_OK || rm[0] != -1 || rm[1] != 0 || cm[0] != 1 || fabs(total - 0.6) > 1e-9) {
         fprintf(stderr, "smoke: solve_jv failed (%d, total=%.3f, rm=[%d,%d])\n", rc, total, rm[0], rm[1]);
         return 1;
     }
