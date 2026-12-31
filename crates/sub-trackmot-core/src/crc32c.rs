@@ -24,13 +24,26 @@ const fn make_table() -> [u32; 256] {
 
 static CRC32C_TABLE: [u32; 256] = make_table();
 
-/// Compute CRC32C over `bytes`.
+/// Scalar CRC32C reference used by parity tests and `no_std` fallbacks.
 #[inline]
-pub fn crc32c(bytes: &[u8]) -> u32 {
+pub fn crc32c_scalar(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
     !crc
+}
+
+/// Compute CRC32C over `bytes`.
+#[inline]
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::crc32c_dispatch(bytes)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        crc32c_scalar(bytes)
+    }
 }

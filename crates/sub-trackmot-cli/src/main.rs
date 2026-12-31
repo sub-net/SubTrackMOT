@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use sub_trackmot_core::{
-    decode_stm1_frame, encode_stm1_frame, Box2D, CostMetric, Detection, FixedTracker, JvWorkspace,
-    RecordKind, StmHeader, TrackSnapshot, TrackState, TrackerConfig, TrackerMode,
+    crc32c, decode_stm1_frame, encode_stm1_frame, Box2D, CostMetric, Detection, FixedTracker,
+    JvWorkspace, RecordKind, StmHeader, TrackSnapshot, TrackState, TrackerConfig, TrackerMode,
     DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_PAYLOAD_BYTES, STM1_VERSION, TRACK_RECORD_2D_BYTES,
     TRAILER_BYTES,
 };
@@ -267,13 +267,112 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     let fps = (frames as f64) / t1.elapsed().as_secs_f64();
 
+    let jv_rect_us = bench_jv(48, 32, 200);
+    let t32_us = bench_tracker_n(32, 40);
+    let t33_us = bench_tracker_n(33, 40);
+    let ocsort_us = bench_ocsort_gap(40);
+    let wide_us = bench_jv(16, 96, 200);
+    let crc_mbs = bench_crc_mbs(256 * 1024, 40);
+
     if has_flag(args, "--json") {
-        println!("{{\"jv_64x64_us\":{jv64_us:.2},\"tracker_50obj_fps\":{fps:.1}}}");
+        println!(
+            "{{\"jv_64x64_us\":{jv64_us:.2},\"tracker_50obj_fps\":{fps:.1},\"jv_48x32_us\":{jv_rect_us:.2},\"tracker_32_us\":{t32_us:.2},\"tracker_33_us\":{t33_us:.2},\"ocsort_gap_us\":{ocsort_us:.2},\"jv_16x96_us\":{wide_us:.2},\"crc32c_mbs\":{crc_mbs:.1}}}"
+        );
     } else {
         println!("JV 64x64 avg: {jv64_us:.2} us");
         println!("ByteTrack 50-obj throughput: {fps:.1} FPS");
+        println!("JV 48x32 avg: {jv_rect_us:.2} us");
+        println!("ByteTrack 32-obj frame: {t32_us:.2} us");
+        println!("ByteTrack 33-obj frame: {t33_us:.2} us");
+        println!("OC-SORT gap frame: {ocsort_us:.2} us");
+        println!("JV 16x96 avg: {wide_us:.2} us");
+        println!("CRC32C throughput: {crc_mbs:.1} MB/s");
     }
     Ok(())
+}
+
+fn bench_jv(rows: usize, cols: usize, iters: usize) -> f64 {
+    let mut ws = JvWorkspace::<200, 100>::new();
+    let mut costs = vec![0.0f64; rows * cols];
+    for (i, slot) in costs.iter_mut().enumerate() {
+        *slot = ((i * 37) % 100) as f64 / 100.0;
+    }
+    let mut rm = [-1i32; 200];
+    let mut cm = [-1i32; 100];
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = ws.solve(&costs, rows, cols, 0.85, &mut rm[..rows], &mut cm[..cols]);
+    }
+    t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+}
+
+fn bench_tracker_n(n: usize, frames: usize) -> f64 {
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut dets = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = (i as f32) * 18.0;
+        dets.push(Detection {
+            bbox: Box2D {
+                x1: x,
+                y1: 20.0,
+                x2: x + 16.0,
+                y2: 48.0,
+            },
+            score: 0.9,
+            class_id: 0,
+        });
+    }
+    let mut snaps = [empty_snap(); 64];
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        let _ = tracker.update(&dets, false, &mut snaps);
+    }
+    t0.elapsed().as_secs_f64() * 1e6 / (frames as f64)
+}
+
+fn bench_ocsort_gap(frames: usize) -> f64 {
+    let mut tracker = FixedTracker::<16, 16>::new(TrackerConfig {
+        mode: TrackerMode::OcSort,
+        min_init_hits: 1,
+        max_lost_frames: 20,
+        ..TrackerConfig::default()
+    });
+    let mut snaps = [empty_snap(); 16];
+    let det = [Detection {
+        bbox: Box2D {
+            x1: 10.0,
+            y1: 10.0,
+            x2: 40.0,
+            y2: 50.0,
+        },
+        score: 0.9,
+        class_id: 0,
+    }];
+    let _ = tracker.update(&det, false, &mut snaps);
+    let t0 = Instant::now();
+    for f in 0..frames {
+        if f % 6 == 5 {
+            let _ = tracker.update(&det, false, &mut snaps);
+        } else {
+            let _ = tracker.update(&[], false, &mut snaps);
+        }
+    }
+    t0.elapsed().as_secs_f64() * 1e6 / (frames as f64)
+}
+
+fn bench_crc_mbs(len: usize, iters: usize) -> f64 {
+    let buf = vec![0x5Au8; len];
+    let t0 = Instant::now();
+    let mut acc = 0u32;
+    for _ in 0..iters {
+        acc ^= crc32c(&buf);
+    }
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    let _ = acc;
+    (len * iters) as f64 / secs / 1_000_000.0
 }
 
 fn main() -> ExitCode {

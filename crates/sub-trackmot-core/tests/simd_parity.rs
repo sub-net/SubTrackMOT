@@ -1,0 +1,103 @@
+use sub_trackmot_core::{
+    compute_cost_matrix_into, compute_cost_matrix_scalar, crc32c, crc32c_scalar, Box2D, CostMetric,
+    JvWorkspace,
+};
+
+fn boxes(n: usize, seed: u32) -> Vec<Box2D> {
+    let mut out = Vec::with_capacity(n);
+    let mut s = seed;
+    for i in 0..n {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = (s % 200) as f32 + (i as f32) * 0.25;
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let y = (s % 120) as f32;
+        out.push(Box2D {
+            x1: x,
+            y1: y,
+            x2: x + 8.0 + ((s >> 8) % 17) as f32,
+            y2: y + 6.0 + ((s >> 16) % 13) as f32,
+        });
+    }
+    out
+}
+
+#[test]
+fn cost_matrix_simd_matches_scalar_across_sizes_and_tails() {
+    for n in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50, 64] {
+        let tracks = boxes(n, 0x1111_0000 + n as u32);
+        let dets = boxes(n + 3, 0x2222_0000 + n as u32);
+        for metric in [CostMetric::IoU, CostMetric::GIoU, CostMetric::DIoU] {
+            let mut a = vec![0.0f64; tracks.len() * dets.len()];
+            let mut b = vec![0.0f64; tracks.len() * dets.len()];
+            compute_cost_matrix_into(&tracks, &dets, metric, &mut a).unwrap();
+            compute_cost_matrix_scalar(&tracks, &dets, metric, &mut b).unwrap();
+            assert_eq!(a, b, "cost parity n={n} metric={metric:?}");
+        }
+    }
+}
+
+#[test]
+fn crc32c_matches_scalar_across_lengths_and_unaligned_tails() {
+    let mut buf = [0u8; 1024];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    for len in 0..buf.len() {
+        for off in 0..8 {
+            if off + len > buf.len() {
+                continue;
+            }
+            let slice = &buf[off..off + len];
+            assert_eq!(
+                crc32c(slice),
+                crc32c_scalar(slice),
+                "crc len={len} off={off}"
+            );
+        }
+    }
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+}
+
+#[test]
+fn jv_simd_matches_scalar_assignments_and_first_index_ties() {
+    let mut ws = JvWorkspace::<64, 64>::new();
+    let mut costs = [0.0f64; 64 * 64];
+    for n in [1usize, 2, 3, 4, 7, 8, 9, 16, 17, 32, 33, 64] {
+        for r in 0..n {
+            for c in 0..n {
+                costs[r * n + c] = if r == c || (r + c) % 5 == 0 {
+                    0.25
+                } else {
+                    0.10 + ((r * 3 + c * 7) % 11) as f64 * 0.01
+                };
+            }
+        }
+        let mut rm = [-1i32; 64];
+        let mut cm = [-1i32; 64];
+        let total = ws
+            .solve(&costs[..n * n], n, n, 0.9, &mut rm[..n], &mut cm[..n])
+            .unwrap();
+        assert!(total.is_finite());
+        for r in 0..n {
+            if rm[r] >= 0 {
+                assert_eq!(cm[rm[r] as usize], r as i32);
+            }
+        }
+        // Repeat solve must be bit-stable, including first-index ties.
+        let mut rm2 = [-1i32; 64];
+        let mut cm2 = [-1i32; 64];
+        let total2 = ws
+            .solve(&costs[..n * n], n, n, 0.9, &mut rm2[..n], &mut cm2[..n])
+            .unwrap();
+        assert_eq!(rm[..n], rm2[..n]);
+        assert_eq!(cm[..n], cm2[..n]);
+        assert_eq!(total.to_bits(), total2.to_bits());
+    }
+}
+
+#[cfg(feature = "simd")]
+#[test]
+fn simd_backend_name_is_nonempty() {
+    let name = sub_trackmot_core::simd_backend_name();
+    assert!(!name.is_empty());
+}

@@ -98,23 +98,7 @@ impl KalmanBox {
             }
             // Joseph form for a scalar measurement H = e_k:
             // P := A P A^T + r k k^T, with A = I - k e_k^T. Products stay unfused.
-            let r = r_diag[k];
-            let mut ap = [[0.0f64; 7]; 7];
-            for i in 0..7 {
-                for j in 0..7 {
-                    let prod = gain[i] * self.p[k][j];
-                    ap[i][j] = self.p[i][j] - prod;
-                }
-            }
-            let mut next = [[0.0f64; 7]; 7];
-            for i in 0..7 {
-                for j in 0..7 {
-                    let prod = ap[i][k] * gain[j];
-                    let krk = r * gain[i] * gain[j];
-                    next[i][j] = ap[i][j] - prod + krk;
-                }
-            }
-            self.p = next;
+            joseph_update(&mut self.p, &gain, k, r_diag[k]);
             symmetrize_cov(&mut self.p);
         }
         self.x[2] = self.x[2].max(1.0);
@@ -146,6 +130,32 @@ impl KalmanBox {
             self.predict();
         }
         self.update(z_curr);
+    }
+}
+
+fn joseph_update(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, r: f64) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::joseph_rank_one(p, gain, k, r);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let mut ap = [[0.0f64; 7]; 7];
+        for i in 0..7 {
+            for j in 0..7 {
+                let prod = gain[i] * p[k][j];
+                ap[i][j] = p[i][j] - prod;
+            }
+        }
+        let mut next = [[0.0f64; 7]; 7];
+        for i in 0..7 {
+            for j in 0..7 {
+                let prod = ap[i][k] * gain[j];
+                let krk = r * gain[i] * gain[j];
+                next[i][j] = ap[i][j] - prod + krk;
+            }
+        }
+        *p = next;
     }
 }
 

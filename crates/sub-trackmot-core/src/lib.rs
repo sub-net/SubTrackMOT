@@ -2,9 +2,12 @@
 
 #![no_std]
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod cost;
 pub mod crc32c;
@@ -12,13 +15,15 @@ pub mod error;
 pub mod format;
 pub mod jv;
 pub mod kalman;
+#[cfg(feature = "simd")]
+pub mod simd;
 pub mod tracker;
 
 pub use cost::{
     compute_cost_matrix_into, compute_cost_matrix_mahalanobis_3d, compute_cost_matrix_scalar, diou,
     giou, iou, mahalanobis_3d_cost, mahalanobis_3d_sq, Box2D, Box3D,
 };
-pub use crc32c::crc32c;
+pub use crc32c::{crc32c, crc32c_scalar};
 pub use error::TrackError;
 pub use format::{
     decode_stm1_frame, encode_stm1_frame, CostMetric, RecordKind, StmHeader, TrackState,
@@ -30,6 +35,8 @@ pub use format::{
 pub use jv::solve_rect_jv;
 pub use jv::{validate_jv_inputs, JvWorkspace, MAX_JV_ABS_COST, MAX_JV_DIM};
 pub use kalman::{ocm_direction_cost, KalmanBox};
+#[cfg(feature = "simd")]
+pub use simd::simd_backend_name;
 pub use tracker::{
     detection_is_valid, mr2_rescore_union, Detection, FixedTracker, TrackSnapshot, TrackerConfig,
     DEFAULT_DT_S, MAX_NOSTD_PAIRS,

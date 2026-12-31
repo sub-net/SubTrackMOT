@@ -127,25 +127,18 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
                     rej_pred_col = prev_from_cur_row;
                 }
 
-                let mut best_j: Option<usize> = None;
-                let mut best_val = f64::INFINITY;
-                for j in 0..cols {
-                    if self.visited_col[j] {
-                        continue;
-                    }
-                    let c = costs[base + j];
-                    if c.is_finite() {
-                        let cand = d + (c - u_cur - self.v[j]);
-                        if cand < self.min_slack[j] {
-                            self.min_slack[j] = cand;
-                            self.prev_col[j] = prev_from_cur_row;
-                        }
-                    }
-                    if self.min_slack[j] < best_val {
-                        best_val = self.min_slack[j];
-                        best_j = Some(j);
-                    }
-                }
+                jv_expand_slack(
+                    &costs[base..base + cols],
+                    &self.visited_col[..cols],
+                    u_cur,
+                    &self.v[..cols],
+                    d,
+                    prev_from_cur_row,
+                    &mut self.min_slack[..cols],
+                    &mut self.prev_col[..cols],
+                );
+                let (best_j, best_val) =
+                    jv_pick_argmin(&self.min_slack[..cols], &self.visited_col[..cols]);
 
                 match best_j {
                     Some(j_star) if best_val < best_rej => {
@@ -220,6 +213,72 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn jv_expand_slack(
+    costs_row: &[f64],
+    visited: &[bool],
+    u_cur: f64,
+    v: &[f64],
+    d: f64,
+    prev_from_cur_row: i32,
+    min_slack: &mut [f64],
+    prev_col: &mut [i32],
+) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::jv_update_slack(
+            costs_row,
+            visited,
+            u_cur,
+            v,
+            d,
+            prev_from_cur_row,
+            min_slack,
+            prev_col,
+        );
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        for j in 0..costs_row.len() {
+            if visited[j] {
+                continue;
+            }
+            let c = costs_row[j];
+            if c.is_finite() {
+                let cand = d + (c - u_cur - v[j]);
+                if cand < min_slack[j] {
+                    min_slack[j] = cand;
+                    prev_col[j] = prev_from_cur_row;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn jv_pick_argmin(min_slack: &[f64], visited: &[bool]) -> (Option<usize>, f64) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::jv_argmin_slack(min_slack, visited)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let mut best_j: Option<usize> = None;
+        let mut best_val = f64::INFINITY;
+        for j in 0..min_slack.len() {
+            if visited[j] {
+                continue;
+            }
+            if min_slack[j] < best_val {
+                best_val = min_slack[j];
+                best_j = Some(j);
+            }
+        }
+        (best_j, best_val)
+    }
+}
+
 /// Convenience `alloc`-backed entry point for arbitrary rectangular dimensions.
 #[cfg(feature = "alloc")]
 pub fn solve_rect_jv(
@@ -279,25 +338,17 @@ pub fn solve_rect_jv(
                 rej_pred_col = prev_from_cur_row;
             }
 
-            let mut best_j: Option<usize> = None;
-            let mut best_val = f64::INFINITY;
-            for j in 0..cols {
-                if visited_col[j] {
-                    continue;
-                }
-                let c = costs[base + j];
-                if c.is_finite() {
-                    let cand = d + (c - u_cur - v[j]);
-                    if cand < min_slack[j] {
-                        min_slack[j] = cand;
-                        prev_col[j] = prev_from_cur_row;
-                    }
-                }
-                if min_slack[j] < best_val {
-                    best_val = min_slack[j];
-                    best_j = Some(j);
-                }
-            }
+            jv_expand_slack(
+                &costs[base..base + cols],
+                &visited_col,
+                u_cur,
+                &v,
+                d,
+                prev_from_cur_row,
+                &mut min_slack,
+                &mut prev_col,
+            );
+            let (best_j, best_val) = jv_pick_argmin(&min_slack, &visited_col);
 
             match best_j {
                 Some(j_star) if best_val < best_rej => {

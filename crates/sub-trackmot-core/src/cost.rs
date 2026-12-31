@@ -286,5 +286,16 @@ pub fn compute_cost_matrix_into(
     metric: CostMetric,
     out_costs: &mut [f64],
 ) -> Result<(), TrackError> {
-    compute_cost_matrix_scalar(tracks, dets, metric, out_costs)
+    #[cfg(feature = "simd")]
+    {
+        require_cost_len(tracks.len(), dets.len(), out_costs)?;
+        if metric == CostMetric::Mahalanobis3d {
+            return Err(TrackError::InvalidArgument);
+        }
+        crate::simd::cost_matrix_soa(tracks, dets, metric, out_costs)
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        compute_cost_matrix_scalar(tracks, dets, metric, out_costs)
+    }
 }
