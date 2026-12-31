@@ -37,16 +37,17 @@ impl Box2D {
         (0.5 * (self.x1 + self.x2), 0.5 * (self.y1 + self.y2))
     }
 
-    /// Return `true` when every edge is finite, the box is not inverted, and
-    /// width, height, area, aspect products, and Kalman corners stay finite in `f32`.
+    /// Return `true` when every edge is finite, both extents are strictly
+    /// positive, and width, height, area, aspect products, and Kalman corners
+    /// stay finite in `f32`.
     #[inline]
     pub fn is_valid(self) -> bool {
         if !(self.x1.is_finite()
             && self.y1.is_finite()
             && self.x2.is_finite()
             && self.y2.is_finite()
-            && self.x2 >= self.x1
-            && self.y2 >= self.y1)
+            && self.x2 > self.x1
+            && self.y2 > self.y1)
         {
             return false;
         }
@@ -56,6 +57,9 @@ impl Box2D {
         let (cx, cy, s, r) = self.to_uysr();
         if !(w.is_finite()
             && h.is_finite()
+            && w > 0.0
+            && h > 0.0
+            && (w * h) > 0.0
             && (w * h).is_finite()
             && (self.x1 + self.x2).is_finite()
             && (self.y1 + self.y2).is_finite()

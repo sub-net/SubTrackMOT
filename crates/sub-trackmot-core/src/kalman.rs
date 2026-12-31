@@ -68,6 +68,7 @@ impl KalmanBox {
 
     /// Advance state and covariance by one time step (`dt = 1.0`).
     pub fn predict(&mut self) {
+        self.sanitize_state();
         let prev_x = self.x;
         let prev_p = self.p;
         if self.x[6] + self.x[2] <= 0.0 {
@@ -75,7 +76,7 @@ impl KalmanBox {
         }
         self.x[0] += self.x[4];
         self.x[1] += self.x[5];
-        self.x[2] = (self.x[2] + self.x[6]).max(1.0);
+        self.x[2] = (self.x[2] + self.x[6]).max(1e-6);
 
         // Compute F * P * F^T + Q where F adds velocity indices (4,5,6) to (0,1,2).
         let mut fp = self.p;
@@ -108,6 +109,7 @@ impl KalmanBox {
 
     /// Update state with a real bounding-box measurement `z = [u, v, s, r]`.
     pub fn update(&mut self, bbox: Box2D) {
+        self.sanitize_state();
         if !bbox.x1.is_finite()
             || !bbox.y1.is_finite()
             || !bbox.x2.is_finite()
@@ -143,7 +145,7 @@ impl KalmanBox {
             joseph_update(&mut self.p, &gain, k, r_diag[k]);
             symmetrize_cov(&mut self.p);
         }
-        self.x[2] = self.x[2].max(1.0);
+        self.x[2] = self.x[2].max(1e-6);
         self.x[3] = self.x[3].max(1e-4);
         if !state_finite(&self.x) || !cov_finite(&self.p) {
             self.x = prev_x;

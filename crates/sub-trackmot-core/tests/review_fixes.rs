@@ -1,9 +1,9 @@
 use sub_trackmot_core::{
     compute_cost_matrix_into, compute_cost_matrix_mahalanobis_3d, compute_cost_matrix_scalar,
-    decode_stm1_frame, diou, encode_stm1_frame, giou, iou, Box2D, Box3D, CostMetric, Detection,
-    FixedTracker, JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError, TrackSnapshot,
-    TrackState, TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_JV_ABS_COST,
-    STM1_VERSION, TRAILER_BYTES,
+    decode_stm1_frame, detection_is_valid, diou, encode_stm1_frame, giou, iou, Box2D, Box3D,
+    CostMetric, Detection, FixedTracker, JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError,
+    TrackSnapshot, TrackState, TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES,
+    MAX_JV_ABS_COST, STM1_VERSION, TRAILER_BYTES,
 };
 
 fn empty_snap() -> TrackSnapshot {
@@ -426,8 +426,25 @@ fn disjoint_collinear_degenerate_giou_cost_is_one_and_does_not_associate() {
         x2: 10.0,
         y2: 100.0,
     };
-    assert!(a.is_valid());
-    assert!(b.is_valid());
+    let huge_line = Box2D {
+        x1: 2.5e19,
+        y1: 0.0,
+        x2: 2.5e19,
+        y2: 1.5e19,
+    };
+    assert!(!a.is_valid());
+    assert!(!b.is_valid());
+    assert!(!huge_line.is_valid());
+    assert!(!detection_is_valid(&Detection {
+        bbox: a,
+        score: 0.9,
+        class_id: 0,
+    }));
+    assert!(!detection_is_valid(&Detection {
+        bbox: b,
+        score: 0.9,
+        class_id: 0,
+    }));
     assert_eq!(giou(a, b), -1.0);
     let cost = 0.5 * (1.0 - giou(a, b) as f64);
     assert_eq!(cost, 1.0);
@@ -454,25 +471,102 @@ fn disjoint_collinear_degenerate_giou_cost_is_one_and_does_not_associate() {
 
     let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
         cost_metric: CostMetric::GIoU,
-        min_init_hits: 1,
+        min_init_hits: 2,
         init_score_thresh: 0.1,
         match_cost_thresh: 0.8,
         ..TrackerConfig::default()
     });
     let mut out = [empty_snap(); 4];
-    let both = [
-        Detection {
-            bbox: a,
-            score: 0.9,
-            class_id: 0,
-        },
-        Detection {
-            bbox: b,
-            score: 0.9,
-            class_id: 0,
-        },
-    ];
-    assert_eq!(tracker.update(&both, false, &mut out), 2);
+    let first = [Detection {
+        bbox: a,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&first, false, &mut out), 0);
+    let second = [Detection {
+        bbox: b,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&second, false, &mut out), 0);
+    assert_eq!(tracker.active_tracks(&mut out), 0);
+    assert!(
+        out.iter().all(|s| s.state != TrackState::Confirmed),
+        "degenerate zero-width boxes must not spawn or confirm tracks"
+    );
+
+    let tiny_a = Box2D {
+        x1: 10.0,
+        y1: 0.0,
+        x2: 10.01,
+        y2: 10.0,
+    };
+    let tiny_b = Box2D {
+        x1: 10.0,
+        y1: 100.0,
+        x2: 10.01,
+        y2: 100.01,
+    };
+    assert!(tiny_a.is_valid());
+    assert!(tiny_b.is_valid());
+    let mut tiny_tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        match_cost_thresh: 0.8,
+        ..TrackerConfig::default()
+    });
+    let tiny_first = [Detection {
+        bbox: tiny_a,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tiny_tracker.update(&tiny_first, false, &mut out), 1);
+    let first_id = out[0].track_id;
+    let tiny_second = [Detection {
+        bbox: tiny_b,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tiny_tracker.update(&tiny_second, false, &mut out), 2);
+    assert!(
+        out[..2].iter().any(|s| s.track_id == first_id),
+        "the first tiny track must stay unmatched"
+    );
+    assert!(
+        out[..2]
+            .iter()
+            .any(|s| s.track_id != first_id && s.hits == 1),
+        "the second tiny box must spawn a separate track"
+    );
+    assert!(
+        out[..2].iter().all(|s| s.hits == 1),
+        "tiny disjoint boxes must never associate across frames"
+    );
+
+    let hdr = StmHeader {
+        version: STM1_VERSION,
+        mode: TrackerMode::ByteTrack,
+        cost_metric: CostMetric::GIoU,
+        flags: 0,
+        frame_index: 1,
+        timestamp_us: 1,
+        img_width_px: 640,
+        img_height_px: 480,
+        record_count: 1,
+        record_kind: RecordKind::Detections,
+        payload_len: DET_RECORD_2D_BYTES as u32,
+    };
+    let mut body = [0u8; DET_RECORD_2D_BYTES];
+    body[0..4].copy_from_slice(&a.x1.to_le_bytes());
+    body[4..8].copy_from_slice(&a.y1.to_le_bytes());
+    body[8..12].copy_from_slice(&a.x2.to_le_bytes());
+    body[12..16].copy_from_slice(&a.y2.to_le_bytes());
+    body[16..20].copy_from_slice(&0.9f32.to_le_bytes());
+    let mut frame = [0u8; HEADER_BYTES + DET_RECORD_2D_BYTES + TRAILER_BYTES];
+    assert_eq!(
+        encode_stm1_frame(&hdr, &body, &mut frame),
+        Err(TrackError::InvalidGeometry)
+    );
 }
 
 #[test]
@@ -507,6 +601,120 @@ fn kalman_nonfinite_state_never_emits_infinite_corners() {
             && after_update.y2.is_finite()
     );
     assert!(kf.x.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn kalman_sanitizes_corrupted_state_before_nonfinite_measurement() {
+    let mut kf = KalmanBox::init(Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    kf.x[0] = f64::NAN;
+    kf.update(Box2D {
+        x1: f32::NAN,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    assert!(
+        kf.x.iter().all(|v| v.is_finite()),
+        "update must sanitize public state even when the measurement is NaN"
+    );
+    kf.x[1] = f64::INFINITY;
+    kf.predict();
+    assert!(
+        kf.x.iter().all(|v| v.is_finite()),
+        "predict must sanitize public state before advancing"
+    );
+}
+
+#[test]
+fn kalman_predict_keeps_small_positive_area() {
+    let small = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 0.01,
+        y2: 10.0,
+    };
+    assert!(small.is_valid());
+    let mut kf = KalmanBox::init(small);
+    let area_before = kf.x[2];
+    assert!(
+        (area_before - 0.1).abs() < 1e-5,
+        "init area {area_before} must stay near 0.1"
+    );
+    kf.predict();
+    assert!(
+        (kf.x[2] - area_before).abs() < 1e-4,
+        "predict must not inflate small area {} to 1.0",
+        kf.x[2]
+    );
+    let recon = kf.bbox();
+    assert!(
+        (recon.width() - 0.01).abs() < 1e-3 && (recon.height() - 10.0).abs() < 1e-2,
+        "predicted box {:?} must keep the small positive extents",
+        recon
+    );
+}
+
+#[test]
+fn overflowing_disjoint_giou_stays_scale_invariant() {
+    let a = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.5e19,
+        y2: 1.5e19,
+    };
+    let b = Box2D {
+        x1: 1.6e19,
+        y1: 0.0,
+        x2: 3.1e19,
+        y2: 1.5e19,
+    };
+    let a_s = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 15.0,
+        y2: 15.0,
+    };
+    let b_s = Box2D {
+        x1: 16.0,
+        y1: 0.0,
+        x2: 31.0,
+        y2: 15.0,
+    };
+    assert!(a.is_valid() && b.is_valid() && a_s.is_valid() && b_s.is_valid());
+    let g = giou(a, b);
+    let g_s = giou(a_s, b_s);
+    assert!(
+        (g + 1.0 / 31.0).abs() < 1e-5,
+        "huge disjoint GIoU {g} must stay near -1/31"
+    );
+    assert!(
+        (g - g_s).abs() < 1e-5,
+        "huge GIoU {g} must match the scaled pair {g_s}"
+    );
+    let cost = 0.5 * (1.0 - g as f64);
+    assert!(
+        (cost - 0.516129).abs() < 1e-5,
+        "huge disjoint GIoU cost {cost} must stay near 0.516129"
+    );
+
+    let tracks = [a];
+    let dets = [b; 17];
+    let mut simd = [0.0f64; 17];
+    let mut scalar = [0.0f64; 17];
+    compute_cost_matrix_into(&tracks, &dets, CostMetric::GIoU, &mut simd).unwrap();
+    compute_cost_matrix_scalar(&tracks, &dets, CostMetric::GIoU, &mut scalar).unwrap();
+    assert_eq!(simd, scalar);
+    for (i, c) in simd.iter().enumerate() {
+        assert!(
+            (*c - 0.516129).abs() < 1e-5,
+            "simd/scalar GIoU cost {c} at lane {i} must stay near 0.516129"
+        );
+    }
 }
 
 #[test]
@@ -821,6 +1029,28 @@ fn velocity_scales_with_timestamp_delta() {
     assert!(
         v_fast.abs() > v_slow.abs() * 1.4,
         "half the frame interval must raise px/s: slow={v_slow} fast={v_fast}"
+    );
+}
+
+#[test]
+fn tiny_positive_dt_keeps_exported_velocity_finite() {
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 4];
+    let first = [det_at(0.0, 0.9)];
+    assert_eq!(
+        tracker.update_with_dt(&first, false, 1.0 / 30.0, &mut out),
+        1
+    );
+    let second = [det_at(1.0, 0.9)];
+    assert_eq!(tracker.update_with_dt(&second, false, 1e-40, &mut out), 1);
+    assert!(
+        out[0].vx_px_s.is_finite() && out[0].vy_px_s.is_finite(),
+        "vx={} vy={} must stay finite for dt_s=1e-40",
+        out[0].vx_px_s,
+        out[0].vy_px_s
     );
 }
 

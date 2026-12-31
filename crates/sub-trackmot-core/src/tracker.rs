@@ -94,7 +94,7 @@ pub fn mr2_rescore_union(s_prev: f32, s_curr: f32) -> f32 {
     1.0 - (1.0 - a) * (1.0 - b)
 }
 
-/// Return `true` when a detection score and box are finite and the box is not inverted.
+/// Return `true` when a detection score is finite and the box has positive extents.
 #[inline]
 pub fn detection_is_valid(d: &Detection) -> bool {
     d.score.is_finite() && d.bbox.is_valid()
@@ -157,9 +157,9 @@ fn metric_pair_cost(metric: CostMetric, a: Box2D, b: Box2D) -> f64 {
     }
 }
 
-fn fill_assoc_cost_row<const MAX_TRACKS: usize>(
+fn fill_assoc_cost_row(
     config: TrackerConfig,
-    tracks: &[InternalTrack; MAX_TRACKS],
+    tracks: &[InternalTrack],
     r: usize,
     t_slots: &[usize],
     t_boxes: &[Box2D],
@@ -187,6 +187,9 @@ fn fill_assoc_cost_row<const MAX_TRACKS: usize>(
 /// Zero-allocation fixed-capacity multi-object tracker.
 pub struct FixedTracker<const MAX_TRACKS: usize, const MAX_DETS: usize> {
     pub config: TrackerConfig,
+    #[cfg(feature = "alloc")]
+    tracks: alloc::vec::Vec<InternalTrack>,
+    #[cfg(not(feature = "alloc"))]
     tracks: [InternalTrack; MAX_TRACKS],
     next_id: u64,
     jv: JvWorkspace<MAX_TRACKS, MAX_DETS>,
@@ -216,6 +219,9 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
     pub fn new(config: TrackerConfig) -> Self {
         Self {
             config,
+            #[cfg(feature = "alloc")]
+            tracks: alloc::vec![InternalTrack::empty(); MAX_TRACKS],
+            #[cfg(not(feature = "alloc"))]
             tracks: [InternalTrack::empty(); MAX_TRACKS],
             next_id: 1,
             jv: JvWorkspace::new(),
@@ -587,7 +593,6 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
 
     /// Copy active track snapshots into `out_tracks` and return the count written.
     pub fn active_tracks(&self, out_tracks: &mut [TrackSnapshot]) -> usize {
-        let inv_dt = 1.0 / self.dt_s;
         let mut n = 0usize;
         for t in &self.tracks {
             if !t.active || n >= out_tracks.len() {
@@ -596,8 +601,8 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
             out_tracks[n] = TrackSnapshot {
                 track_id: t.track_id,
                 bbox: t.kf.bbox(),
-                vx_px_s: (t.kf.x[4] * inv_dt) as f32,
-                vy_px_s: (t.kf.x[5] * inv_dt) as f32,
+                vx_px_s: velocity_px_s(t.kf.x[4], self.dt_s),
+                vy_px_s: velocity_px_s(t.kf.x[5], self.dt_s),
                 score: t.score,
                 class_id: t.class_id,
                 age_frames: t.age_frames,
@@ -609,4 +614,13 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
         }
         n
     }
+}
+
+/// Convert a per-frame pixel delta into pixels per second without `f32` overflow.
+fn velocity_px_s(delta_px: f64, dt_s: f64) -> f32 {
+    if delta_px == 0.0 {
+        return 0.0;
+    }
+    let v = delta_px / dt_s;
+    v.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
 }
