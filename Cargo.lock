@@ -94,28 +94,28 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sub-trackmot-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-trackmot-core",
 ]
 
 [[package]]
 name = "sub-trackmot-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "sub-trackmot-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-trackmot-core",
 ]
 
 [[package]]
 name = "sub-trackmot-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "js-sys",
  "sub-trackmot-core",

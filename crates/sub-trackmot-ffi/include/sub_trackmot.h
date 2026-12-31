@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SUB_TRACKMOT_VERSION_STRING "0.2.0"
+#define SUB_TRACKMOT_VERSION_STRING "0.3.0"
 
 #define SUB_TRACKMOT_OK 0
 #define SUB_TRACKMOT_ERR_NULL 1
