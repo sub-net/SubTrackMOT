@@ -35,12 +35,18 @@ impl KalmanBox {
     /// Current estimated 2D bounding box.
     #[inline]
     pub fn bbox(&self) -> Box2D {
-        Box2D::from_uysr(
-            self.x[0] as f32,
-            self.x[1] as f32,
-            self.x[2] as f32,
-            self.x[3] as f32,
-        )
+        let cx = self.x[0];
+        let cy = self.x[1];
+        let s = self.x[2].max(1e-6);
+        let r = self.x[3].max(1e-4);
+        let w = libm::sqrt(s * r);
+        let h = libm::sqrt(s / r);
+        Box2D {
+            x1: (cx - 0.5 * w) as f32,
+            y1: (cy - 0.5 * h) as f32,
+            x2: (cx + 0.5 * w) as f32,
+            y2: (cy + 0.5 * h) as f32,
+        }
     }
 
     /// Advance state and covariance by one time step (`dt = 1.0`).

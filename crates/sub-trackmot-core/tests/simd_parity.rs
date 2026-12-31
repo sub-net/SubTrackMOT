@@ -37,6 +37,41 @@ fn cost_matrix_simd_matches_scalar_across_sizes_and_tails() {
 }
 
 #[test]
+fn widely_separated_giou_diou_parity_17_detections() {
+    let track = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0e13,
+        y2: 1.0e13,
+    };
+    let far = Box2D {
+        x1: 2.0e19,
+        y1: 2.0e19,
+        x2: 2.0e19 + 1.0e13,
+        y2: 2.0e19 + 1.0e13,
+    };
+    assert!(track.is_valid());
+    assert!(far.is_valid());
+    let tracks = [track];
+    let dets = [far; 17];
+    for metric in [CostMetric::GIoU, CostMetric::DIoU] {
+        let mut simd = [0.0f64; 17];
+        let mut scalar = [0.0f64; 17];
+        compute_cost_matrix_into(&tracks, &dets, metric, &mut simd).unwrap();
+        compute_cost_matrix_scalar(&tracks, &dets, metric, &mut scalar).unwrap();
+        for i in 0..17 {
+            assert!(
+                simd[i].is_finite() && scalar[i].is_finite(),
+                "NaN/Inf cost at lane {i} metric={metric:?} simd={} scalar={}",
+                simd[i],
+                scalar[i]
+            );
+        }
+        assert_eq!(simd, scalar, "widely separated parity metric={metric:?}");
+    }
+}
+
+#[test]
 fn crc32c_matches_scalar_across_lengths_and_unaligned_tails() {
     let mut buf = [0u8; 1024];
     for (i, b) in buf.iter_mut().enumerate() {

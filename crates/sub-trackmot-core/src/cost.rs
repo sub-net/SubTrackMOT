@@ -38,7 +38,7 @@ impl Box2D {
     }
 
     /// Return `true` when every edge is finite, the box is not inverted, and
-    /// width, height, area, and center stay finite in `f32`.
+    /// width, height, area, aspect products, and Kalman corners stay finite in `f32`.
     #[inline]
     pub fn is_valid(self) -> bool {
         if !(self.x1.is_finite()
@@ -54,21 +54,41 @@ impl Box2D {
         let h = self.height();
         let area = w * h;
         let (cx, cy) = self.center();
-        w.is_finite() && h.is_finite() && area.is_finite() && cx.is_finite() && cy.is_finite()
+        if !(w.is_finite() && h.is_finite() && area.is_finite() && cx.is_finite() && cy.is_finite())
+        {
+            return false;
+        }
+        if w > 0.0 && h > 0.0 {
+            let ratio = w / h;
+            if !ratio.is_finite() || !(area * ratio).is_finite() || !(area / ratio).is_finite() {
+                return false;
+            }
+            let recon = Self::from_uysr(cx, cy, area, ratio);
+            if !(recon.x1.is_finite()
+                && recon.y1.is_finite()
+                && recon.x2.is_finite()
+                && recon.y2.is_finite())
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Construct from `[cx, cy, area, aspect_ratio]`.
     #[inline]
     pub fn from_uysr(cx: f32, cy: f32, s: f32, r: f32) -> Self {
-        let area = s.max(1e-6);
-        let ratio = r.max(1e-4);
-        let w = libm::sqrtf(area * ratio);
-        let h = area / w;
+        let area = (s.max(1e-6)) as f64;
+        let ratio = (r.max(1e-4)) as f64;
+        let w = libm::sqrt(area * ratio);
+        let h = libm::sqrt(area / ratio);
+        let cx = cx as f64;
+        let cy = cy as f64;
         Self {
-            x1: cx - 0.5 * w,
-            y1: cy - 0.5 * h,
-            x2: cx + 0.5 * w,
-            y2: cy + 0.5 * h,
+            x1: (cx - 0.5 * w) as f32,
+            y1: (cy - 0.5 * h) as f32,
+            x2: (cx + 0.5 * w) as f32,
+            y2: (cy + 0.5 * h) as f32,
         }
     }
 
@@ -143,7 +163,7 @@ pub fn giou(a: Box2D, b: Box2D) -> f32 {
     let cx2 = a.x2.max(b.x2);
     let cy2 = a.y2.max(b.y2);
     let c_area = (cx2 - cx1).max(0.0) * (cy2 - cy1).max(0.0);
-    if c_area <= 1e-12 {
+    if !c_area.is_finite() || c_area <= 1e-12 {
         base
     } else {
         (base - (c_area - union) / c_area).clamp(-1.0, 1.0)
@@ -166,7 +186,7 @@ pub fn diou(a: Box2D, b: Box2D) -> f32 {
     let cw = (cx2 - cx1).max(0.0);
     let ch = (cy2 - cy1).max(0.0);
     let c2 = cw * cw + ch * ch;
-    if c2 <= 1e-12 {
+    if !c2.is_finite() || !rho2.is_finite() || c2 <= 1e-12 {
         base
     } else {
         (base - rho2 / c2).clamp(-1.0, 1.0)

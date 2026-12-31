@@ -274,6 +274,83 @@ fn extreme_finite_boxes_do_not_spawn_nonfinite_snapshots() {
 }
 
 #[test]
+fn extreme_aspect_ratio_boxes_are_rejected() {
+    let wide = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0e20,
+        y2: 1.0,
+    };
+    let tall = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0,
+        y2: 1.0e20,
+    };
+    assert!(wide.area().is_finite());
+    assert!(tall.area().is_finite());
+    assert!(!wide.is_valid());
+    assert!(!tall.is_valid());
+
+    let mut kf = KalmanBox::init(Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    kf.x[2] = 1.0e20;
+    kf.x[3] = 1.0e20;
+    let recon = kf.bbox();
+    assert!(
+        recon.x1.is_finite()
+            && recon.y1.is_finite()
+            && recon.x2.is_finite()
+            && recon.y2.is_finite(),
+        "Kalman bbox must keep corners finite for extreme s,r"
+    );
+
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 8];
+    let dets = [
+        Detection {
+            bbox: wide,
+            score: 0.9,
+            class_id: 0,
+        },
+        Detection {
+            bbox: tall,
+            score: 0.9,
+            class_id: 0,
+        },
+    ];
+    assert_eq!(tracker.update(&dets, false, &mut out), 0);
+    assert_eq!(tracker.active_tracks(&mut out), 0);
+}
+
+#[test]
+fn nostd_129_identical_frames_keep_track_count() {
+    let mut tracker = FixedTracker::<129, 129>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut dets = [det_at(0.0, 0.9); 129];
+    for (i, d) in dets.iter_mut().enumerate() {
+        *d = det_at((i as f32) * 30.0, 0.9);
+    }
+    let mut out = [empty_snap(); 129];
+    assert_eq!(tracker.update(&dets, false, &mut out), 129);
+    assert_eq!(
+        tracker.update(&dets, false, &mut out),
+        129,
+        "a second identical 129-object frame must not spawn duplicate tracks"
+    );
+}
+
+#[test]
 fn short_out_costs_returns_error() {
     let a = [Box2D {
         x1: 0.0,

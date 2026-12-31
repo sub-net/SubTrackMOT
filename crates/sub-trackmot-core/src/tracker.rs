@@ -1,7 +1,7 @@
 //! Zero-allocation fixed-capacity multi-object tracker supporting `ByteTrack`,
 //! `OC-SORT`, `ByteTraX`, and `MR2-ByteTrack` rescoring.
 
-use crate::cost::{compute_cost_matrix_into, Box2D};
+use crate::cost::{compute_cost_matrix_into, diou, giou, iou, Box2D};
 use crate::error::TrackError;
 use crate::format::{CostMetric, TrackState, TrackerMode};
 use crate::jv::JvWorkspace;
@@ -145,6 +145,42 @@ impl InternalTrack {
             time_since_update: 0,
             state: TrackState::Removed,
         }
+    }
+}
+
+fn metric_pair_cost(metric: CostMetric, a: Box2D, b: Box2D) -> f64 {
+    match metric {
+        CostMetric::IoU => (1.0 - iou(a, b)) as f64,
+        CostMetric::GIoU => (0.5 * (1.0 - giou(a, b))) as f64,
+        CostMetric::DIoU => (0.5 * (1.0 - diou(a, b))) as f64,
+        CostMetric::Mahalanobis3d => f64::INFINITY,
+    }
+}
+
+fn fill_assoc_cost_row<const MAX_TRACKS: usize>(
+    config: TrackerConfig,
+    tracks: &[InternalTrack; MAX_TRACKS],
+    r: usize,
+    t_slots: &[usize],
+    t_boxes: &[Box2D],
+    det_boxes: &[Box2D],
+    row: &mut [f64],
+) {
+    let tb = t_boxes[r];
+    let slot = t_slots[r];
+    let t = &tracks[slot];
+    for (c, &db) in det_boxes.iter().enumerate() {
+        let mut cost = metric_pair_cost(config.cost_metric, tb, db);
+        if config.mode == TrackerMode::OcSort {
+            if t.time_since_update > 1 {
+                let obs_c = metric_pair_cost(config.cost_metric, t.last_obs, db);
+                if obs_c < cost {
+                    cost = obs_c;
+                }
+            }
+            cost += config.ocm_weight * ocm_direction_cost(t.last_obs, db, t.last_dir);
+        }
+        row[c] = cost;
     }
 }
 
@@ -419,64 +455,86 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
             Some(v) => v,
             None => return,
         };
-        if use_len == 0 || use_len > self.cost_buf.len() {
+        if use_len == 0 {
             return;
         }
-        if compute_cost_matrix_into(
-            t_boxes,
-            det_boxes,
-            self.config.cost_metric,
-            &mut self.cost_buf[..use_len],
-        )
-        .is_err()
-        {
-            return;
-        }
-        if self.config.mode == TrackerMode::OcSort {
-            let mut last_obs = [Box2D::default(); MAX_TRACKS];
-            for (r, &slot) in t_slots.iter().enumerate() {
-                last_obs[r] = self.tracks[slot].last_obs;
+
+        let mut row_m = [-1i32; MAX_TRACKS];
+        let mut col_m = [-1i32; MAX_DETS];
+        if use_len > self.cost_buf.len() {
+            let config = self.config;
+            let tracks = &self.tracks;
+            if self
+                .jv
+                .solve_with_rows(
+                    nr,
+                    nc,
+                    thresh,
+                    |r, row| {
+                        fill_assoc_cost_row(config, tracks, r, t_slots, t_boxes, det_boxes, row);
+                    },
+                    &mut row_m[..nr],
+                    &mut col_m[..nc],
+                )
+                .is_err()
+            {
+                return;
             }
+        } else {
             if compute_cost_matrix_into(
-                &last_obs[..nr],
+                t_boxes,
                 det_boxes,
                 self.config.cost_metric,
-                &mut self.obs_cost_buf[..use_len],
+                &mut self.cost_buf[..use_len],
             )
             .is_err()
             {
                 return;
             }
-            for (r, &slot) in t_slots.iter().enumerate() {
-                let t = &self.tracks[slot];
-                for c in 0..nc {
-                    if t.time_since_update > 1 {
-                        let obs_c = self.obs_cost_buf[r * nc + c];
-                        if obs_c < self.cost_buf[r * nc + c] {
-                            self.cost_buf[r * nc + c] = obs_c;
+            if self.config.mode == TrackerMode::OcSort {
+                let mut last_obs = [Box2D::default(); MAX_TRACKS];
+                for (r, &slot) in t_slots.iter().enumerate() {
+                    last_obs[r] = self.tracks[slot].last_obs;
+                }
+                if compute_cost_matrix_into(
+                    &last_obs[..nr],
+                    det_boxes,
+                    self.config.cost_metric,
+                    &mut self.obs_cost_buf[..use_len],
+                )
+                .is_err()
+                {
+                    return;
+                }
+                for (r, &slot) in t_slots.iter().enumerate() {
+                    let t = &self.tracks[slot];
+                    for c in 0..nc {
+                        if t.time_since_update > 1 {
+                            let obs_c = self.obs_cost_buf[r * nc + c];
+                            if obs_c < self.cost_buf[r * nc + c] {
+                                self.cost_buf[r * nc + c] = obs_c;
+                            }
                         }
+                        let pen = ocm_direction_cost(t.last_obs, det_boxes[c], t.last_dir);
+                        self.cost_buf[r * nc + c] += self.config.ocm_weight * pen;
                     }
-                    let pen = ocm_direction_cost(t.last_obs, det_boxes[c], t.last_dir);
-                    self.cost_buf[r * nc + c] += self.config.ocm_weight * pen;
                 }
             }
-        }
 
-        let mut row_m = [-1i32; MAX_TRACKS];
-        let mut col_m = [-1i32; MAX_DETS];
-        if self
-            .jv
-            .solve(
-                &self.cost_buf[..use_len],
-                nr,
-                nc,
-                thresh,
-                &mut row_m[..nr],
-                &mut col_m[..nc],
-            )
-            .is_err()
-        {
-            return;
+            if self
+                .jv
+                .solve(
+                    &self.cost_buf[..use_len],
+                    nr,
+                    nc,
+                    thresh,
+                    &mut row_m[..nr],
+                    &mut col_m[..nc],
+                )
+                .is_err()
+            {
+                return;
+            }
         }
         for (r, &mc) in row_m[..nr].iter().enumerate() {
             if mc >= 0 {

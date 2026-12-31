@@ -60,14 +60,11 @@ pub fn simd_backend_name() -> &'static str {
 
 #[inline]
 fn has_avx512() -> bool {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx512f"))]
-    {
-        true
-    }
+    // AVX-512 kernels use BW/VL ops (JV masked stores, 256-bit mask compares).
+    // Compile-time `avx512f` alone is not enough.
     #[cfg(all(
         feature = "simd",
         target_arch = "x86_64",
-        not(target_feature = "avx512f"),
         target_feature = "sse2",
         feature = "std"
     ))]
@@ -76,14 +73,31 @@ fn has_avx512() -> bool {
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl")
     }
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        not(feature = "std")
+    ))]
+    {
+        true
+    }
     #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64", target_feature = "avx512f"),
         all(
             feature = "simd",
             target_arch = "x86_64",
-            not(target_feature = "avx512f"),
             target_feature = "sse2",
             feature = "std"
+        ),
+        all(
+            feature = "simd",
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            not(feature = "std")
         )
     )))]
     {
@@ -434,7 +448,7 @@ fn cost_row_with_backend(
     match backend {
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         SimdBackend::Avx512 => {
-            // SAFETY: AVX-512F/BW/VL detected or compiled in. Slices share `out.len()`.
+            // SAFETY: AVX-512F+BW+VL detected at runtime, or compiled in on `no_std`. Slices share `out.len()`.
             unsafe {
                 x86::cost_row_avx512(tb, x1, y1, x2, y2, area, metric, out);
             }
@@ -739,7 +753,7 @@ fn giou_from_parts(
     let cx2 = ax2.max(bx2);
     let cy2 = ay2.max(by2);
     let c_area = (cx2 - cx1).max(0.0) * (cy2 - cy1).max(0.0);
-    if c_area <= 1e-12 {
+    if !c_area.is_finite() || c_area <= 1e-12 {
         base
     } else {
         (base - (c_area - union) / c_area).clamp(-1.0, 1.0)
@@ -774,7 +788,7 @@ fn diou_from_parts(
     let cw = (cx2 - cx1).max(0.0);
     let ch = (cy2 - cy1).max(0.0);
     let c2 = cw * cw + ch * ch;
-    if c2 <= 1e-12 {
+    if !c2.is_finite() || !rho2.is_finite() || c2 <= 1e-12 {
         base
     } else {
         (base - rho2 / c2).clamp(-1.0, 1.0)
@@ -973,10 +987,13 @@ mod x86 {
                     _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero),
                     _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero),
                 );
-                let small = _mm_cmple_ps(c_area, _mm_set1_ps(1e-12));
+                let usable = _mm_and_ps(
+                    _mm_cmpgt_ps(c_area, _mm_set1_ps(1e-12)),
+                    _mm_cmple_ps(c_area, _mm_set1_ps(f32::MAX)),
+                );
                 let giou = _mm_sub_ps(base, _mm_div_ps(_mm_sub_ps(c_area, union), c_area));
                 let clamped = _mm_min_ps(_mm_max_ps(giou, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
-                _mm_or_ps(_mm_and_ps(small, base), _mm_andnot_ps(small, clamped))
+                _mm_or_ps(_mm_and_ps(usable, clamped), _mm_andnot_ps(usable, base))
             }
             CostMetric::DIoU => {
                 let acx = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ax1, ax2));
@@ -990,10 +1007,16 @@ mod x86 {
                 let cw = _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero);
                 let ch = _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero);
                 let c2 = _mm_add_ps(_mm_mul_ps(cw, cw), _mm_mul_ps(ch, ch));
-                let small = _mm_cmple_ps(c2, _mm_set1_ps(1e-12));
+                let usable = _mm_and_ps(
+                    _mm_and_ps(
+                        _mm_cmpgt_ps(c2, _mm_set1_ps(1e-12)),
+                        _mm_cmple_ps(c2, _mm_set1_ps(f32::MAX)),
+                    ),
+                    _mm_cmple_ps(rho2, _mm_set1_ps(f32::MAX)),
+                );
                 let diou = _mm_sub_ps(base, _mm_div_ps(rho2, c2));
                 let clamped = _mm_min_ps(_mm_max_ps(diou, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
-                _mm_or_ps(_mm_and_ps(small, base), _mm_andnot_ps(small, clamped))
+                _mm_or_ps(_mm_and_ps(usable, clamped), _mm_andnot_ps(usable, base))
             }
         }
     }
@@ -1135,7 +1158,10 @@ mod x86 {
                                 zero,
                             ),
                         );
-                        let small = _mm256_cmp_ps(c_area, _mm256_set1_ps(1e-12), _CMP_LE_OS);
+                        let usable = _mm256_and_ps(
+                            _mm256_cmp_ps(c_area, _mm256_set1_ps(1e-12), _CMP_GT_OS),
+                            _mm256_cmp_ps(c_area, _mm256_set1_ps(f32::MAX), _CMP_LE_OS),
+                        );
                         let giou = _mm256_sub_ps(
                             base,
                             _mm256_div_ps(_mm256_sub_ps(c_area, union), c_area),
@@ -1144,7 +1170,10 @@ mod x86 {
                             _mm256_max_ps(giou, _mm256_set1_ps(-1.0)),
                             _mm256_set1_ps(1.0),
                         );
-                        _mm256_or_ps(_mm256_and_ps(small, base), _mm256_andnot_ps(small, clamped))
+                        _mm256_or_ps(
+                            _mm256_and_ps(usable, clamped),
+                            _mm256_andnot_ps(usable, base),
+                        )
                     }
                     CostMetric::DIoU => {
                         let acx = _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ax1, ax2));
@@ -1164,13 +1193,22 @@ mod x86 {
                             zero,
                         );
                         let c2 = _mm256_add_ps(_mm256_mul_ps(cw, cw), _mm256_mul_ps(ch, ch));
-                        let small = _mm256_cmp_ps(c2, _mm256_set1_ps(1e-12), _CMP_LE_OS);
+                        let usable = _mm256_and_ps(
+                            _mm256_and_ps(
+                                _mm256_cmp_ps(c2, _mm256_set1_ps(1e-12), _CMP_GT_OS),
+                                _mm256_cmp_ps(c2, _mm256_set1_ps(f32::MAX), _CMP_LE_OS),
+                            ),
+                            _mm256_cmp_ps(rho2, _mm256_set1_ps(f32::MAX), _CMP_LE_OS),
+                        );
                         let diou = _mm256_sub_ps(base, _mm256_div_ps(rho2, c2));
                         let clamped = _mm256_min_ps(
                             _mm256_max_ps(diou, _mm256_set1_ps(-1.0)),
                             _mm256_set1_ps(1.0),
                         );
-                        _mm256_or_ps(_mm256_and_ps(small, base), _mm256_andnot_ps(small, clamped))
+                        _mm256_or_ps(
+                            _mm256_and_ps(usable, clamped),
+                            _mm256_andnot_ps(usable, base),
+                        )
                     }
                 };
                 let one = _mm256_set1_ps(1.0);
@@ -1193,7 +1231,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub unsafe fn cost_row_avx512(
         tb: Box2D,
         x1: &[f32],
@@ -1249,7 +1287,8 @@ mod x86 {
                                 zero,
                             ),
                         );
-                        let small_c = _mm512_cmp_ps_mask(c_area, _mm512_set1_ps(1e-12), _CMP_LE_OS);
+                        let usable = _mm512_cmp_ps_mask(c_area, _mm512_set1_ps(1e-12), _CMP_GT_OS)
+                            & _mm512_cmp_ps_mask(c_area, _mm512_set1_ps(f32::MAX), _CMP_LE_OS);
                         let giou = _mm512_sub_ps(
                             base,
                             _mm512_div_ps(_mm512_sub_ps(c_area, union), c_area),
@@ -1258,7 +1297,7 @@ mod x86 {
                             _mm512_max_ps(giou, _mm512_set1_ps(-1.0)),
                             _mm512_set1_ps(1.0),
                         );
-                        _mm512_mask_blend_ps(small_c, gclamped, base)
+                        _mm512_mask_blend_ps(usable, base, gclamped)
                     }
                     CostMetric::DIoU => {
                         let acx = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ax1, ax2));
@@ -1277,13 +1316,15 @@ mod x86 {
                             zero,
                         );
                         let c2 = _mm512_add_ps(_mm512_mul_ps(cw, cw), _mm512_mul_ps(ch, ch));
-                        let small_c = _mm512_cmp_ps_mask(c2, _mm512_set1_ps(1e-12), _CMP_LE_OS);
+                        let usable = _mm512_cmp_ps_mask(c2, _mm512_set1_ps(1e-12), _CMP_GT_OS)
+                            & _mm512_cmp_ps_mask(c2, _mm512_set1_ps(f32::MAX), _CMP_LE_OS)
+                            & _mm512_cmp_ps_mask(rho2, _mm512_set1_ps(f32::MAX), _CMP_LE_OS);
                         let diou = _mm512_sub_ps(base, _mm512_div_ps(rho2, c2));
                         let dclamped = _mm512_min_ps(
                             _mm512_max_ps(diou, _mm512_set1_ps(-1.0)),
                             _mm512_set1_ps(1.0),
                         );
-                        _mm512_mask_blend_ps(small_c, dclamped, base)
+                        _mm512_mask_blend_ps(usable, base, dclamped)
                     }
                 };
                 let one = _mm512_set1_ps(1.0);
@@ -1413,7 +1454,7 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     pub unsafe fn jv_update_slack_avx512(
         costs_row: &[f64],
         visited: &[bool],
@@ -1591,11 +1632,14 @@ mod neon {
                             vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero),
                             vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero),
                         );
-                        let small = vcleq_f32(c_area, vdupq_n_f32(1e-12));
+                        let usable = vandq_u32(
+                            vcgtq_f32(c_area, vdupq_n_f32(1e-12)),
+                            vcleq_f32(c_area, vdupq_n_f32(f32::MAX)),
+                        );
                         let giou = vsubq_f32(base, vdivq_f32(vsubq_f32(c_area, union), c_area));
                         let clamped =
                             vminq_f32(vmaxq_f32(giou, vdupq_n_f32(-1.0)), vdupq_n_f32(1.0));
-                        vbslq_f32(small, base, clamped)
+                        vbslq_f32(usable, clamped, base)
                     }
                     CostMetric::DIoU => {
                         let half = vdupq_n_f32(0.5);
@@ -1612,11 +1656,17 @@ mod neon {
                         let ch =
                             vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero);
                         let c2 = vaddq_f32(vmulq_f32(cw, cw), vmulq_f32(ch, ch));
-                        let small = vcleq_f32(c2, vdupq_n_f32(1e-12));
+                        let usable = vandq_u32(
+                            vandq_u32(
+                                vcgtq_f32(c2, vdupq_n_f32(1e-12)),
+                                vcleq_f32(c2, vdupq_n_f32(f32::MAX)),
+                            ),
+                            vcleq_f32(rho2, vdupq_n_f32(f32::MAX)),
+                        );
                         let diou = vsubq_f32(base, vdivq_f32(rho2, c2));
                         let clamped =
                             vminq_f32(vmaxq_f32(diou, vdupq_n_f32(-1.0)), vdupq_n_f32(1.0));
-                        vbslq_f32(small, base, clamped)
+                        vbslq_f32(usable, clamped, base)
                     }
                 };
                 let one = vdupq_n_f32(1.0);
@@ -1747,10 +1797,13 @@ mod wasm {
                         f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero),
                         f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero),
                     );
-                    let small_c = f32x4_le(c_area, f32x4_splat(1e-12));
+                    let usable = v128_and(
+                        f32x4_gt(c_area, f32x4_splat(1e-12)),
+                        f32x4_le(c_area, f32x4_splat(f32::MAX)),
+                    );
                     let giou = f32x4_sub(base, f32x4_div(f32x4_sub(c_area, union), c_area));
                     let gclamped = f32x4_min(f32x4_max(giou, f32x4_splat(-1.0)), f32x4_splat(1.0));
-                    v128_bitselect(base, gclamped, small_c)
+                    v128_bitselect(gclamped, base, usable)
                 }
                 CostMetric::DIoU => {
                     let half = f32x4_splat(0.5);
@@ -1766,10 +1819,16 @@ mod wasm {
                     let cw = f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero);
                     let ch = f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero);
                     let c2 = f32x4_add(f32x4_mul(cw, cw), f32x4_mul(ch, ch));
-                    let small_c = f32x4_le(c2, f32x4_splat(1e-12));
+                    let usable = v128_and(
+                        v128_and(
+                            f32x4_gt(c2, f32x4_splat(1e-12)),
+                            f32x4_le(c2, f32x4_splat(f32::MAX)),
+                        ),
+                        f32x4_le(rho2, f32x4_splat(f32::MAX)),
+                    );
                     let diou = f32x4_sub(base, f32x4_div(rho2, c2));
                     let dclamped = f32x4_min(f32x4_max(diou, f32x4_splat(-1.0)), f32x4_splat(1.0));
-                    v128_bitselect(base, dclamped, small_c)
+                    v128_bitselect(dclamped, base, usable)
                 }
             };
             let one = f32x4_splat(1.0);
