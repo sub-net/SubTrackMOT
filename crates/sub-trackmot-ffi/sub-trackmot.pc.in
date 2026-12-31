@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-trackmot
+Description: SubTrackMOT C99 multi-object tracking and rectangular JV assignment library
+URL: https://git.exil.es/algo/SubTrackMOT
+Version: @VERSION@
+Libs: -L${libdir} -lsub_trackmot
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

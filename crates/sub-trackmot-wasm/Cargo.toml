@@ -1,0 +1,24 @@
+[package]
+name = "sub-trackmot-wasm"
+description = "WebAssembly (wasm-bindgen) bindings for SubTrackMOT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mot", "tracking", "bytetrack", "wasm", "webassembly"]
+categories = ["algorithms", "computer-vision", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-trackmot-core/simd"]
+
+[dependencies]
+js-sys = "0.3"
+sub-trackmot-core = { path = "../sub-trackmot-core", features = ["alloc"] }
+wasm-bindgen = "0.2"

@@ -1,0 +1,23 @@
+[package]
+name = "sub-trackmot-cli"
+description = "Command-line multi-object tracker, STM1 inspector, evaluator, and benchmark tool for SubTrackMOT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mot", "tracking", "bytetrack", "oc-sort", "cli"]
+categories = ["command-line-utilities", "computer-vision"]
+
+[[bin]]
+name = "sub-trackmot"
+path = "src/main.rs"
+
+[features]
+default = ["simd"]
+simd = ["sub-trackmot-core/simd"]
+
+[dependencies]
+sub-trackmot-core = { path = "../sub-trackmot-core", features = ["std"] }

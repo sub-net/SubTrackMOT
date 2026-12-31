@@ -1,0 +1,349 @@
+//! Native rectangular Jonker-Volgenant linear assignment with implicit rejection.
+//!
+//! Solves `m x n` assignment minimizing matched costs plus `reject_cost` for every
+//! unmatched row (without expanding the matrix to `(m + n) x (m + n)`), using `f64` dual
+//! variables and caller-reusable `O(m + n)` workspace slices.
+
+use crate::error::TrackError;
+
+/// Reusable zero-allocation workspace for rectangular Jonker-Volgenant assignment.
+pub struct JvWorkspace<const MAX_M: usize, const MAX_N: usize> {
+    pub u: [f64; MAX_M],
+    pub v: [f64; MAX_N],
+    pub min_slack: [f64; MAX_N],
+    pub prev_col: [i32; MAX_N],
+    pub visited_col: [bool; MAX_N],
+}
+
+impl<const MAX_M: usize, const MAX_N: usize> Default for JvWorkspace<MAX_M, MAX_N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
+    /// Construct a zeroed reusable workspace.
+    pub const fn new() -> Self {
+        Self {
+            u: [0.0; MAX_M],
+            v: [0.0; MAX_N],
+            min_slack: [0.0; MAX_N],
+            prev_col: [-1; MAX_N],
+            visited_col: [false; MAX_N],
+        }
+    }
+
+    /// Solve `rows x cols` rectangular assignment with implicit row rejection at `reject_cost`.
+    ///
+    /// Writes matched column index (or `-1` if rejected/unmatched) into `out_row_match[..rows]`
+    /// and matched row index (or `-1`) into `out_col_match[..cols]`.
+    /// Returns the total objective cost (matched edge costs + `reject_cost` per unmatched row).
+    pub fn solve(
+        &mut self,
+        costs: &[f64],
+        rows: usize,
+        cols: usize,
+        reject_cost: f64,
+        out_row_match: &mut [i32],
+        out_col_match: &mut [i32],
+    ) -> Result<f64, TrackError> {
+        if rows > MAX_M || cols > MAX_N {
+            return Err(TrackError::LimitExceeded);
+        }
+        if !reject_cost.is_finite() {
+            return Err(TrackError::InvalidArgument);
+        }
+        let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
+        if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
+            return Err(TrackError::OutputTooSmall);
+        }
+        out_row_match[..rows].fill(-1);
+        out_col_match[..cols].fill(-1);
+        if rows == 0 {
+            return Ok(0.0);
+        }
+        if cols == 0 {
+            return Ok((rows as f64) * reject_cost);
+        }
+
+        // Initialize feasible duals: u[r] <= reject_cost, u[r] + v[j] <= C[r, j], v[j] <= 0.
+        for (r, ur) in self.u.iter_mut().enumerate().take(rows) {
+            let mut min_c = reject_cost;
+            let base = r * cols;
+            for &val in &costs[base..base + cols] {
+                if val.is_finite() && val < min_c {
+                    min_c = val;
+                }
+            }
+            *ur = min_c;
+        }
+        self.v[..cols].fill(0.0);
+
+        for i in 0..rows {
+            self.min_slack[..cols].fill(f64::INFINITY);
+            self.prev_col[..cols].fill(-1);
+            self.visited_col[..cols].fill(false);
+
+            let mut cur_row = i;
+            let mut prev_from_cur_row: i32 = -1;
+            let mut d = 0.0f64;
+            let mut best_rej = reject_cost - self.u[i];
+            let mut rej_pred_col: i32 = -1;
+            let sink_is_reject: bool;
+            let sink_col: i32;
+
+            loop {
+                let base = cur_row * cols;
+                let u_cur = self.u[cur_row];
+                let rej_cand = d + (reject_cost - u_cur);
+                if rej_cand < best_rej {
+                    best_rej = rej_cand;
+                    rej_pred_col = prev_from_cur_row;
+                }
+
+                let mut best_j: Option<usize> = None;
+                let mut best_val = f64::INFINITY;
+                for j in 0..cols {
+                    if self.visited_col[j] {
+                        continue;
+                    }
+                    let c = costs[base + j];
+                    if c.is_finite() {
+                        let cand = d + (c - u_cur - self.v[j]);
+                        if cand < self.min_slack[j] {
+                            self.min_slack[j] = cand;
+                            self.prev_col[j] = prev_from_cur_row;
+                        }
+                    }
+                    if self.min_slack[j] < best_val {
+                        best_val = self.min_slack[j];
+                        best_j = Some(j);
+                    }
+                }
+
+                match best_j {
+                    Some(j_star) if best_val < best_rej => {
+                        self.visited_col[j_star] = true;
+                        d = best_val;
+                        let matched_r = out_col_match[j_star];
+                        if matched_r < 0 {
+                            sink_is_reject = false;
+                            sink_col = j_star as i32;
+                            break;
+                        }
+                        cur_row = matched_r as usize;
+                        prev_from_cur_row = j_star as i32;
+                    }
+                    _ => {
+                        d = best_rej;
+                        sink_is_reject = true;
+                        sink_col = -1;
+                        break;
+                    }
+                }
+            }
+
+            // Dual update preserving complementary slackness and implicit rejection bounds.
+            let delta = d;
+            self.u[i] += delta;
+            for j in 0..cols {
+                if self.visited_col[j] {
+                    let slack = delta - self.min_slack[j];
+                    let matched_r = out_col_match[j];
+                    if matched_r >= 0 {
+                        self.u[matched_r as usize] += slack;
+                    }
+                    self.v[j] -= slack;
+                }
+            }
+
+            // Augment matching along shortest path.
+            let mut c = if sink_is_reject {
+                if rej_pred_col >= 0 {
+                    let old_r = out_col_match[rej_pred_col as usize] as usize;
+                    out_row_match[old_r] = -1;
+                }
+                rej_pred_col
+            } else {
+                sink_col
+            };
+            while c >= 0 {
+                let cu = c as usize;
+                let pc = self.prev_col[cu];
+                let pr = if pc < 0 {
+                    i
+                } else {
+                    out_col_match[pc as usize] as usize
+                };
+                out_row_match[pr] = c;
+                out_col_match[cu] = pr as i32;
+                c = pc;
+            }
+        }
+
+        // Compute exact primal objective cost.
+        let mut total = 0.0f64;
+        for (r, &m) in out_row_match.iter().enumerate().take(rows) {
+            if m >= 0 {
+                total += costs[r * cols + (m as usize)];
+            } else {
+                total += reject_cost;
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Convenience `alloc`-backed entry point for arbitrary rectangular dimensions.
+#[cfg(feature = "alloc")]
+pub fn solve_rect_jv(
+    costs: &[f64],
+    rows: usize,
+    cols: usize,
+    reject_cost: f64,
+    out_row_match: &mut [i32],
+    out_col_match: &mut [i32],
+) -> Result<f64, TrackError> {
+    use alloc::vec;
+    if !reject_cost.is_finite() {
+        return Err(TrackError::InvalidArgument);
+    }
+    let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
+    if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
+        return Err(TrackError::OutputTooSmall);
+    }
+    out_row_match[..rows].fill(-1);
+    out_col_match[..cols].fill(-1);
+    if rows == 0 {
+        return Ok(0.0);
+    }
+    if cols == 0 {
+        return Ok((rows as f64) * reject_cost);
+    }
+
+    let mut u = vec![0.0f64; rows];
+    let mut v = vec![0.0f64; cols];
+    let mut min_slack = vec![0.0f64; cols];
+    let mut prev_col = vec![-1i32; cols];
+    let mut visited_col = vec![false; cols];
+
+    for (r, ur) in u.iter_mut().enumerate() {
+        let mut min_c = reject_cost;
+        for &val in &costs[r * cols..(r + 1) * cols] {
+            if val.is_finite() && val < min_c {
+                min_c = val;
+            }
+        }
+        *ur = min_c;
+    }
+
+    for i in 0..rows {
+        min_slack.fill(f64::INFINITY);
+        prev_col.fill(-1);
+        visited_col.fill(false);
+
+        let mut cur_row = i;
+        let mut prev_from_cur_row: i32 = -1;
+        let mut d = 0.0f64;
+        let mut best_rej = reject_cost - u[i];
+        let mut rej_pred_col: i32 = -1;
+        let sink_is_reject: bool;
+        let sink_col: i32;
+
+        loop {
+            let base = cur_row * cols;
+            let u_cur = u[cur_row];
+            let rej_cand = d + (reject_cost - u_cur);
+            if rej_cand < best_rej {
+                best_rej = rej_cand;
+                rej_pred_col = prev_from_cur_row;
+            }
+
+            let mut best_j: Option<usize> = None;
+            let mut best_val = f64::INFINITY;
+            for j in 0..cols {
+                if visited_col[j] {
+                    continue;
+                }
+                let c = costs[base + j];
+                if c.is_finite() {
+                    let cand = d + (c - u_cur - v[j]);
+                    if cand < min_slack[j] {
+                        min_slack[j] = cand;
+                        prev_col[j] = prev_from_cur_row;
+                    }
+                }
+                if min_slack[j] < best_val {
+                    best_val = min_slack[j];
+                    best_j = Some(j);
+                }
+            }
+
+            match best_j {
+                Some(j_star) if best_val < best_rej => {
+                    visited_col[j_star] = true;
+                    d = best_val;
+                    let matched_r = out_col_match[j_star];
+                    if matched_r < 0 {
+                        sink_is_reject = false;
+                        sink_col = j_star as i32;
+                        break;
+                    }
+                    cur_row = matched_r as usize;
+                    prev_from_cur_row = j_star as i32;
+                }
+                _ => {
+                    d = best_rej;
+                    sink_is_reject = true;
+                    sink_col = -1;
+                    break;
+                }
+            }
+        }
+
+        let delta = d;
+        u[i] += delta;
+        for j in 0..cols {
+            if visited_col[j] {
+                let slack = delta - min_slack[j];
+                let matched_r = out_col_match[j];
+                if matched_r >= 0 {
+                    u[matched_r as usize] += slack;
+                }
+                v[j] -= slack;
+            }
+        }
+
+        let mut c = if sink_is_reject {
+            if rej_pred_col >= 0 {
+                let old_r = out_col_match[rej_pred_col as usize] as usize;
+                out_row_match[old_r] = -1;
+            }
+            rej_pred_col
+        } else {
+            sink_col
+        };
+        while c >= 0 {
+            let cu = c as usize;
+            let pc = prev_col[cu];
+            let pr = if pc < 0 {
+                i
+            } else {
+                out_col_match[pc as usize] as usize
+            };
+            out_row_match[pr] = c;
+            out_col_match[cu] = pr as i32;
+            c = pc;
+        }
+    }
+
+    let mut total = 0.0f64;
+    for (r, &m) in out_row_match.iter().enumerate().take(rows) {
+        if m >= 0 {
+            total += costs[r * cols + (m as usize)];
+        } else {
+            total += reject_cost;
+        }
+    }
+    Ok(total)
+}

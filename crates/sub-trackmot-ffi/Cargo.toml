@@ -1,0 +1,23 @@
+[package]
+name = "sub-trackmot-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubTrackMOT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mot", "tracking", "bytetrack", "oc-sort", "ffi"]
+categories = ["algorithms", "computer-vision", "api-bindings"]
+
+[lib]
+name = "sub_trackmot"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+simd = ["sub-trackmot-core/std", "sub-trackmot-core/simd"]
+
+[dependencies]
+sub-trackmot-core = { path = "../sub-trackmot-core", features = ["std"] }

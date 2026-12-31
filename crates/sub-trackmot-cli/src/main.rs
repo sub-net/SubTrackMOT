@@ -1,0 +1,288 @@
+//! Command-line tool for `SubTrackMOT` (`track`, `eval`, `info`, `verify`, `bench`).
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use sub_trackmot_core::{
+    decode_stm1_frame, encode_stm1_frame, Box2D, CostMetric, Detection, FixedTracker, JvWorkspace,
+    RecordKind, StmHeader, TrackSnapshot, TrackState, TrackerConfig, TrackerMode,
+    DET_RECORD_2D_BYTES, HEADER_BYTES, STM1_VERSION, TRACK_RECORD_2D_BYTES, TRAILER_BYTES,
+};
+
+fn usage() {
+    eprintln!(
+        "Usage:
+  sub-trackmot track --synthetic [--frames N] [--mode bytetrack|ocsort|bytetrax|mr2] --output FILE
+  sub-trackmot eval --synthetic [--mode bytetrack|ocsort|bytetrax|mr2] [--json]
+  sub-trackmot info --input FILE [--json]
+  sub-trackmot verify --input FILE
+  sub-trackmot bench [--json]"
+    );
+}
+
+fn parse_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return Some(args[i + 1].as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn parse_mode(s: &str) -> Result<TrackerMode, String> {
+    match s {
+        "bytetrack" => Ok(TrackerMode::ByteTrack),
+        "ocsort" => Ok(TrackerMode::OcSort),
+        "bytetrax" => Ok(TrackerMode::ByteTraX),
+        "mr2" => Ok(TrackerMode::Mr2Rescored),
+        _ => Err(format!("unknown mode: {s}")),
+    }
+}
+
+fn empty_snap() -> TrackSnapshot {
+    TrackSnapshot {
+        track_id: 0,
+        bbox: Box2D::default(),
+        vx_px_s: 0.0,
+        vy_px_s: 0.0,
+        score: 0.0,
+        class_id: 0,
+        age_frames: 0,
+        hits: 0,
+        time_since_update: 0,
+        state: TrackState::Removed,
+    }
+}
+
+fn cmd_track(args: &[String]) -> Result<(), String> {
+    let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
+    let mode = parse_mode(parse_flag(args, "--mode").unwrap_or("bytetrack"))?;
+    let frames: u64 = parse_flag(args, "--frames")
+        .unwrap_or("30")
+        .parse()
+        .map_err(|_| "invalid --frames")?;
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
+        mode,
+        ..TrackerConfig::default()
+    });
+    let mut snaps = [empty_snap(); 64];
+    let mut last_count = 0usize;
+    for f in 0..frames {
+        let x = 100.0 + (f as f32) * 3.0;
+        let dets = [Detection {
+            bbox: Box2D {
+                x1: x,
+                y1: 50.0,
+                x2: x + 40.0,
+                y2: 110.0,
+            },
+            score: 0.85,
+            class_id: 1,
+        }];
+        last_count = tracker.update(
+            &dets,
+            mode == TrackerMode::Mr2Rescored && (f & 1) == 1,
+            &mut snaps,
+        );
+    }
+    let body_len = last_count * TRACK_RECORD_2D_BYTES;
+    let mut body = vec![0u8; body_len];
+    for (i, s) in snaps[..last_count].iter().enumerate() {
+        let o = i * TRACK_RECORD_2D_BYTES;
+        body[o..o + 8].copy_from_slice(&s.track_id.to_le_bytes());
+        body[o + 8..o + 12].copy_from_slice(&s.bbox.x1.to_le_bytes());
+        body[o + 12..o + 16].copy_from_slice(&s.bbox.y1.to_le_bytes());
+        body[o + 16..o + 20].copy_from_slice(&s.bbox.x2.to_le_bytes());
+        body[o + 20..o + 24].copy_from_slice(&s.bbox.y2.to_le_bytes());
+        body[o + 24..o + 28].copy_from_slice(&s.vx_px_s.to_le_bytes());
+        body[o + 28..o + 32].copy_from_slice(&s.vy_px_s.to_le_bytes());
+        body[o + 32..o + 36].copy_from_slice(&s.score.to_le_bytes());
+        body[o + 36..o + 40].copy_from_slice(&s.class_id.to_le_bytes());
+        body[o + 40..o + 42].copy_from_slice(&s.age_frames.to_le_bytes());
+        body[o + 42..o + 44].copy_from_slice(&s.hits.to_le_bytes());
+        body[o + 44..o + 46].copy_from_slice(&s.time_since_update.to_le_bytes());
+        body[o + 46] = s.state as u8;
+        body[o + 47] = 0;
+    }
+    let hdr = StmHeader {
+        version: STM1_VERSION,
+        mode,
+        cost_metric: CostMetric::IoU,
+        flags: 0,
+        frame_index: frames.saturating_sub(1),
+        timestamp_us: frames * 33_333,
+        img_width_px: 1920,
+        img_height_px: 1080,
+        record_count: last_count as u32,
+        record_kind: RecordKind::Tracks,
+        payload_len: body_len as u32,
+    };
+    let mut frame = vec![0u8; HEADER_BYTES + body_len + TRAILER_BYTES];
+    encode_stm1_frame(&hdr, &body, &mut frame).map_err(|e| e.to_string())?;
+    fs::write(out_path, &frame).map_err(|e| format!("write {out_path}: {e}"))?;
+    println!(
+        "wrote STM1 frame ({last_count} tracks, {} bytes)",
+        frame.len()
+    );
+    Ok(())
+}
+
+fn cmd_eval(args: &[String]) -> Result<(), String> {
+    let mode = parse_mode(parse_flag(args, "--mode").unwrap_or("bytetrack"))?;
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
+        mode,
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut snaps = [empty_snap(); 64];
+    let mut id_switches = 0u32;
+    let mut prev_id = 0u64;
+    for f in 0..60u32 {
+        let score = if f % 7 == 3 { 0.25 } else { 0.88 };
+        let x = 80.0 + (f as f32) * 3.5;
+        let dets = [Detection {
+            bbox: Box2D {
+                x1: x,
+                y1: 40.0,
+                x2: x + 36.0,
+                y2: 100.0,
+            },
+            score,
+            class_id: 0,
+        }];
+        let n = tracker.update(&dets, (f & 1) == 1, &mut snaps);
+        if n > 0 {
+            if prev_id != 0 && snaps[0].track_id != prev_id {
+                id_switches += 1;
+            }
+            prev_id = snaps[0].track_id;
+        }
+    }
+    if has_flag(args, "--json") {
+        println!(
+            "{{\"mode\":{},\"frames\":60,\"id_switches\":{id_switches}}}",
+            mode as u8
+        );
+    } else {
+        println!("eval mode={mode:?} frames=60 id_switches={id_switches}");
+    }
+    Ok(())
+}
+
+fn cmd_info(args: &[String]) -> Result<(), String> {
+    let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
+    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let (hdr, _) = decode_stm1_frame(&raw).map_err(|e| e.to_string())?;
+    if has_flag(args, "--json") {
+        println!(
+            "{{\"magic\":\"STM1\",\"version\":{},\"mode\":{},\"cost_metric\":{},\"frame_index\":{},\"record_count\":{},\"record_kind\":{}}}",
+            hdr.version, hdr.mode as u8, hdr.cost_metric as u8, hdr.frame_index, hdr.record_count, hdr.record_kind as u32
+        );
+    } else {
+        println!(
+            "STM1 v{} mode={:?} metric={:?} frame={} records={} kind={:?} det_stride={}",
+            hdr.version,
+            hdr.mode,
+            hdr.cost_metric,
+            hdr.frame_index,
+            hdr.record_count,
+            hdr.record_kind,
+            DET_RECORD_2D_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
+    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let (hdr, _) = decode_stm1_frame(&raw).map_err(|e| e.to_string())?;
+    println!("verify OK: {} records", hdr.record_count);
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut ws = JvWorkspace::<200, 100>::new();
+    let mut costs = vec![0.0f64; 64 * 64];
+    for (i, slot) in costs.iter_mut().enumerate() {
+        *slot = ((i * 37) % 100) as f64 / 100.0;
+    }
+    let mut rm = [-1i32; 200];
+    let mut cm = [-1i32; 100];
+    let iters = 200usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = ws.solve(&costs, 64, 64, 0.85, &mut rm[..64], &mut cm[..64]);
+    }
+    let jv64_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig::default());
+    let mut dets = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let x = (i as f32) * 30.0;
+        dets.push(Detection {
+            bbox: Box2D {
+                x1: x,
+                y1: 50.0,
+                x2: x + 24.0,
+                y2: 100.0,
+            },
+            score: 0.85,
+            class_id: 0,
+        });
+    }
+    let mut snaps = [empty_snap(); 64];
+    let frames = 100usize;
+    let t1 = Instant::now();
+    for _ in 0..frames {
+        let _ = tracker.update(&dets, false, &mut snaps);
+    }
+    let fps = (frames as f64) / t1.elapsed().as_secs_f64();
+
+    if has_flag(args, "--json") {
+        println!("{{\"jv_64x64_us\":{jv64_us:.2},\"tracker_50obj_fps\":{fps:.1}}}");
+    } else {
+        println!("JV 64x64 avg: {jv64_us:.2} us");
+        println!("ByteTrack 50-obj throughput: {fps:.1} FPS");
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        usage();
+        return ExitCode::from(2);
+    };
+    let rest = &args[1..];
+    let res = match cmd {
+        "track" => cmd_track(rest),
+        "eval" => cmd_eval(rest),
+        "info" => cmd_info(rest),
+        "verify" => cmd_verify(rest),
+        "bench" => cmd_bench(rest),
+        "-h" | "--help" => {
+            usage();
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            usage();
+            return ExitCode::from(2);
+        }
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

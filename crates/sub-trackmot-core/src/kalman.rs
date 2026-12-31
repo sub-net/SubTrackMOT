@@ -1,0 +1,150 @@
+//! Constant-velocity 7-state Kalman filter with OC-SORT virtual trajectory smoothing.
+//!
+//! State vector: `x = [u, v, s, r, du, dv, ds]` where `(u, v)` is box center in pixels,
+//! `s` is box area, and `r = w / h` is aspect ratio.
+
+use crate::cost::Box2D;
+
+/// Constant-velocity Kalman filter for 2D bounding boxes (zero heap allocation).
+#[derive(Debug, Clone, Copy)]
+pub struct KalmanBox {
+    /// State `[u, v, s, r, du, dv, ds]`.
+    pub x: [f64; 7],
+    /// Covariance matrix (7x7 symmetric).
+    pub p: [[f64; 7]; 7],
+}
+
+impl KalmanBox {
+    /// Initialize from an observed bounding box.
+    pub fn init(bbox: Box2D) -> Self {
+        let (u, v, s, r) = bbox.to_uysr();
+        let mut p = [[0.0f64; 7]; 7];
+        p[0][0] = 10.0;
+        p[1][1] = 10.0;
+        p[2][2] = 10.0;
+        p[3][3] = 10.0;
+        p[4][4] = 1000.0;
+        p[5][5] = 1000.0;
+        p[6][6] = 1000.0;
+        Self {
+            x: [u as f64, v as f64, s as f64, r as f64, 0.0, 0.0, 0.0],
+            p,
+        }
+    }
+
+    /// Current estimated 2D bounding box.
+    #[inline]
+    pub fn bbox(&self) -> Box2D {
+        Box2D::from_uysr(
+            self.x[0] as f32,
+            self.x[1] as f32,
+            self.x[2] as f32,
+            self.x[3] as f32,
+        )
+    }
+
+    /// Advance state and covariance by one time step (`dt = 1.0`).
+    pub fn predict(&mut self) {
+        if self.x[6] + self.x[2] <= 0.0 {
+            self.x[6] = 0.0;
+        }
+        self.x[0] += self.x[4];
+        self.x[1] += self.x[5];
+        self.x[2] = (self.x[2] + self.x[6]).max(1.0);
+
+        // Compute F * P * F^T + Q where F adds velocity indices (4,5,6) to (0,1,2).
+        let mut fp = self.p;
+        for j in 0..7 {
+            fp[0][j] += self.p[4][j];
+            fp[1][j] += self.p[5][j];
+            fp[2][j] += self.p[6][j];
+        }
+        let mut next = fp;
+        for i in 0..7 {
+            next[i][0] += fp[i][4];
+            next[i][1] += fp[i][5];
+            next[i][2] += fp[i][6];
+        }
+        // Process noise Q diagonal.
+        next[0][0] += 1.0;
+        next[1][1] += 1.0;
+        next[2][2] += 1.0;
+        next[3][3] += 1.0;
+        next[4][4] += 0.01;
+        next[5][5] += 0.01;
+        next[6][6] += 0.0001;
+        self.p = next;
+    }
+
+    /// Update state with a real bounding-box measurement `z = [u, v, s, r]`.
+    pub fn update(&mut self, bbox: Box2D) {
+        let (u, v, s, r) = bbox.to_uysr();
+        let z = [u as f64, v as f64, s as f64, r as f64];
+        // Measurement noise R diagonal: [1, 1, 10, 10].
+        let r_diag = [1.0f64, 1.0, 10.0, 10.0];
+
+        // Sequential scalar updates across 4 independent observed components (zero 4x4 matrix inversion).
+        for k in 0..4 {
+            let s_kk = self.p[k][k] + r_diag[k];
+            if s_kk <= 1e-12 || !s_kk.is_finite() {
+                continue;
+            }
+            let inv_s = 1.0 / s_kk;
+            let innov = z[k] - self.x[k];
+            let mut gain = [0.0f64; 7];
+            for i in 0..7 {
+                gain[i] = self.p[i][k] * inv_s;
+                self.x[i] += gain[i] * innov;
+            }
+            let row_k = self.p[k];
+            for i in 0..7 {
+                for j in 0..7 {
+                    self.p[i][j] -= gain[i] * row_k[j];
+                }
+            }
+        }
+        self.x[2] = self.x[2].max(1.0);
+        self.x[3] = self.x[3].max(1e-4);
+    }
+
+    /// OC-SORT Observation-Centric Online Smoothing (OOS): replay a linear virtual
+    /// trajectory from `z_prev` to `z_curr` across `gap` occluded frames to remove
+    /// accumulated covariance drift.
+    pub fn apply_virtual_trajectory(&mut self, z_prev: Box2D, z_curr: Box2D, gap: u16) {
+        if gap <= 1 {
+            self.update(z_curr);
+            return;
+        }
+        let steps = gap as f64;
+        for step in 1..gap {
+            let a = (step as f64) / steps;
+            let b = 1.0 - a;
+            let virt = Box2D {
+                x1: (b * z_prev.x1 as f64 + a * z_curr.x1 as f64) as f32,
+                y1: (b * z_prev.y1 as f64 + a * z_curr.y1 as f64) as f32,
+                x2: (b * z_prev.x2 as f64 + a * z_curr.x2 as f64) as f32,
+                y2: (b * z_prev.y2 as f64 + a * z_curr.y2 as f64) as f32,
+            };
+            self.update(virt);
+            self.predict();
+        }
+        self.update(z_curr);
+    }
+}
+
+/// Compute OC-SORT Observation-Centric Momentum (OCM) direction-consistency penalty in `[0.0, 1.0]`.
+#[inline]
+pub fn ocm_direction_cost(prev_obs: Box2D, curr_obs: Box2D, last_dir: (f64, f64)) -> f64 {
+    let (px, py) = prev_obs.center();
+    let (cx, cy) = curr_obs.center();
+    let dx = (cx - px) as f64;
+    let dy = (cy - py) as f64;
+    let n1 = libm::hypot(dx, dy);
+    let n2 = libm::hypot(last_dir.0, last_dir.1);
+    if n1 <= 1e-6 || n2 <= 1e-6 {
+        return 0.0;
+    }
+    let cos_sim = ((dx * last_dir.0 + dy * last_dir.1) / (n1 * n2)).clamp(-1.0, 1.0);
+    // Maps cosine similarity [+1, -1] to angle difference [0, pi] normalized to [0, 1].
+    libm::acos(cos_sim) / core::f64::consts::PI
+}

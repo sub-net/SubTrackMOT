@@ -1,0 +1,25 @@
+[package]
+name = "sub-trackmot-core"
+description = "SubTrackMOT: zero-alloc no_std rectangular Jonker-Volgenant, ByteTrack, OC-SORT, ByteTraX, and MR2-ByteTrack MOT library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mot", "tracking", "bytetrack", "oc-sort", "no-std"]
+categories = ["algorithms", "computer-vision", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+simd = []
+
+[dependencies]
+libm = "0.2"
