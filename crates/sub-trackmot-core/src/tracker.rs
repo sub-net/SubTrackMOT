@@ -2,6 +2,7 @@
 //! `OC-SORT`, `ByteTraX`, and `MR2-ByteTrack` rescoring.
 
 use crate::cost::{compute_cost_matrix_into, Box2D};
+use crate::error::TrackError;
 use crate::format::{CostMetric, TrackState, TrackerMode};
 use crate::jv::JvWorkspace;
 use crate::kalman::{ocm_direction_cost, KalmanBox};
@@ -72,6 +73,16 @@ impl Default for TrackerConfig {
             max_lost_frames: 30,
             ocm_weight: 0.15,
         }
+    }
+}
+
+impl TrackerConfig {
+    /// Reject metric choices that this 2D tracker cannot evaluate.
+    pub fn validate(&self) -> Result<(), TrackError> {
+        if self.cost_metric == CostMetric::Mahalanobis3d {
+            return Err(TrackError::InvalidArgument);
+        }
+        Ok(())
     }
 }
 
@@ -156,7 +167,16 @@ pub struct FixedTracker<const MAX_TRACKS: usize, const MAX_DETS: usize> {
 }
 
 impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MAX_DETS> {
+    /// Construct a tracker after [`TrackerConfig::validate`].
+    pub fn try_new(config: TrackerConfig) -> Result<Self, TrackError> {
+        config.validate()?;
+        Ok(Self::new(config))
+    }
+
     /// Construct a new empty tracker with `config`.
+    ///
+    /// Prefer [`Self::try_new`]. An unsupported metric is stored, but [`Self::update`]
+    /// then fails closed and does not spawn tracks.
     pub fn new(config: TrackerConfig) -> Self {
         Self {
             config,
@@ -218,6 +238,10 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
         } else {
             DEFAULT_DT_S
         };
+
+        if self.config.validate().is_err() {
+            return 0;
+        }
 
         // Step 1: predict all active tracks.
         for t in &mut self.tracks {
@@ -398,11 +422,6 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
         if use_len == 0 || use_len > self.cost_buf.len() {
             return;
         }
-        if self.config.cost_metric == CostMetric::Mahalanobis3d {
-            // 2D tracker inputs cannot form a 3D residual. Leave every pair unmatched.
-            return;
-        }
-
         if compute_cost_matrix_into(
             t_boxes,
             det_boxes,

@@ -101,3 +101,33 @@ fn simd_backend_name_is_nonempty() {
     let name = sub_trackmot_core::simd_backend_name();
     assert!(!name.is_empty());
 }
+
+#[cfg(feature = "simd")]
+#[test]
+#[should_panic]
+fn jv_update_slack_rejects_short_v() {
+    let costs = [0.2f64, 0.4];
+    let visited = [false, false];
+    let v = [0.0f64];
+    let mut min_slack = [f64::INFINITY; 2];
+    let mut prev_col = [-1i32; 2];
+    sub_trackmot_core::simd::jv_update_slack(
+        &costs,
+        &visited,
+        0.0,
+        &v,
+        0.0,
+        -1,
+        &mut min_slack,
+        &mut prev_col,
+    );
+}
+
+#[cfg(feature = "simd")]
+#[test]
+#[should_panic]
+fn jv_argmin_slack_rejects_short_visited() {
+    let min_slack = [0.1f64, 0.2];
+    let visited = [false];
+    let _ = sub_trackmot_core::simd::jv_argmin_slack(&min_slack, &visited);
+}

@@ -15,7 +15,6 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::needless_range_loop)]
-#![allow(clippy::incompatible_msrv)]
 
 use crate::cost::{diou, giou, iou, Box2D};
 use crate::crc32c::crc32c_scalar;
@@ -185,7 +184,68 @@ fn has_sse41() -> bool {
     }
 }
 
-#[inline]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SimdBackend {
+    Scalar,
+    Sse2,
+    Avx2,
+    Avx512,
+    Neon,
+    Wasm,
+}
+
+pub(crate) fn avx512_available() -> bool {
+    detect_cost_backend() == SimdBackend::Avx512
+}
+
+fn detect_cost_backend() -> SimdBackend {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        match CACHE.load(Ordering::Relaxed) {
+            1 => SimdBackend::Sse2,
+            2 => SimdBackend::Avx2,
+            3 => SimdBackend::Avx512,
+            _ => {
+                let b = if has_avx512() {
+                    SimdBackend::Avx512
+                } else if has_avx2() {
+                    SimdBackend::Avx2
+                } else {
+                    SimdBackend::Sse2
+                };
+                CACHE.store(
+                    match b {
+                        SimdBackend::Sse2 => 1,
+                        SimdBackend::Avx2 => 2,
+                        SimdBackend::Avx512 => 3,
+                        _ => 1,
+                    },
+                    Ordering::Relaxed,
+                );
+                b
+            }
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        SimdBackend::Neon
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        SimdBackend::Wasm
+    }
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        SimdBackend::Scalar
+    }
+}
+
 fn has_pclmul() -> bool {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "pclmulqdq"))]
     {
@@ -317,9 +377,11 @@ pub fn cost_matrix_soa(
         area[i] = d.area();
     }
 
+    let backend = detect_cost_backend();
     for (r, &tb) in tracks.iter().enumerate() {
         let row = &mut out_costs[r * cols..(r + 1) * cols];
-        cost_row_dispatch(
+        cost_row_with_backend(
+            backend,
             tb,
             &x1[..cols],
             &y1[..cols],
@@ -353,7 +415,8 @@ fn cost_row_scalar(
     }
 }
 
-fn cost_row_dispatch(
+fn cost_row_with_backend(
+    backend: SimdBackend,
     tb: Box2D,
     x1: &[f32],
     y1: &[f32],
@@ -363,50 +426,65 @@ fn cost_row_dispatch(
     metric: CostMetric,
     out: &mut [f64],
 ) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        if has_avx512() {
+    assert_eq!(x1.len(), out.len());
+    assert_eq!(y1.len(), out.len());
+    assert_eq!(x2.len(), out.len());
+    assert_eq!(y2.len(), out.len());
+    assert_eq!(area.len(), out.len());
+    match backend {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Avx512 => {
             // SAFETY: AVX-512F/BW/VL detected or compiled in. Slices share `out.len()`.
             unsafe {
                 x86::cost_row_avx512(tb, x1, y1, x2, y2, area, metric, out);
             }
-            return;
         }
-        if has_avx2() {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Avx2 => {
             // SAFETY: AVX2 detected or compiled in. Slices share `out.len()`.
             unsafe {
                 x86::cost_row_avx2(tb, x1, y1, x2, y2, area, metric, out);
             }
-            return;
         }
-        // SAFETY: `sse2` is enabled at compile time. Slices share `out.len()`.
-        unsafe {
-            x86::cost_row_sse(tb, x1, y1, x2, y2, area, metric, out);
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Sse2 => {
+            // SAFETY: `sse2` is enabled at compile time. Slices share `out.len()`.
+            unsafe {
+                x86::cost_row_sse(tb, x1, y1, x2, y2, area, metric, out);
+            }
         }
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON is enabled at compile time. Slices share `out.len()`.
-        unsafe {
-            neon::cost_row_neon(tb, x1, y1, x2, y2, area, metric, out);
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        SimdBackend::Neon => {
+            // SAFETY: NEON is enabled at compile time. Slices share `out.len()`.
+            unsafe {
+                neon::cost_row_neon(tb, x1, y1, x2, y2, area, metric, out);
+            }
         }
-    }
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        wasm::cost_row_simd128(tb, x1, y1, x2, y2, area, metric, out);
-    }
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
-        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        let _ = area;
-        cost_row_scalar(tb, x1, y1, x2, y2, metric, out);
+        #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+        SimdBackend::Wasm => {
+            wasm::cost_row_simd128(tb, x1, y1, x2, y2, area, metric, out);
+        }
+        _ => {
+            cost_row_scalar(tb, x1, y1, x2, y2, metric, out);
+        }
     }
 }
 
+fn assert_jv_slack_lens(
+    costs_row: &[f64],
+    visited: &[bool],
+    v: &[f64],
+    min_slack: &[f64],
+    prev_col: &[i32],
+) {
+    assert_eq!(costs_row.len(), visited.len());
+    assert_eq!(costs_row.len(), v.len());
+    assert_eq!(costs_row.len(), min_slack.len());
+    assert_eq!(costs_row.len(), prev_col.len());
+}
+
 /// Update JV min-slack values for one expand step. First-index ties stay scalar-stable.
+#[inline(always)]
 pub fn jv_update_slack(
     costs_row: &[f64],
     visited: &[bool],
@@ -417,10 +495,11 @@ pub fn jv_update_slack(
     min_slack: &mut [f64],
     prev_col: &mut [i32],
 ) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        if has_avx512() {
-            // SAFETY: AVX-512 detected. All slices have length `cols`.
+    assert_jv_slack_lens(costs_row, visited, v, min_slack, prev_col);
+    match detect_cost_backend() {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Avx512 => {
+            // SAFETY: AVX-512 detected. All slices have equal length.
             unsafe {
                 x86::jv_update_slack_avx512(
                     costs_row,
@@ -433,10 +512,10 @@ pub fn jv_update_slack(
                     prev_col,
                 );
             }
-            return;
         }
-        if has_avx2() {
-            // SAFETY: AVX2 detected. All slices have length `cols`.
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Avx2 => {
+            // SAFETY: AVX2 detected. All slices have equal length.
             unsafe {
                 x86::jv_update_slack_avx2(
                     costs_row,
@@ -449,11 +528,42 @@ pub fn jv_update_slack(
                     prev_col,
                 );
             }
-            return;
         }
-        // SAFETY: SSE2 compiled in. All slices have length `cols`.
-        unsafe {
-            x86::jv_update_slack_sse2(
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        SimdBackend::Sse2 => {
+            // SAFETY: SSE2 compiled in. All slices have equal length.
+            unsafe {
+                x86::jv_update_slack_sse2(
+                    costs_row,
+                    visited,
+                    u_cur,
+                    v,
+                    d,
+                    prev_from_cur_row,
+                    min_slack,
+                    prev_col,
+                );
+            }
+        }
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        SimdBackend::Neon => {
+            // SAFETY: NEON compiled in. All slices have equal length.
+            unsafe {
+                neon::jv_update_slack_neon(
+                    costs_row,
+                    visited,
+                    u_cur,
+                    v,
+                    d,
+                    prev_from_cur_row,
+                    min_slack,
+                    prev_col,
+                );
+            }
+        }
+        #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+        SimdBackend::Wasm => {
+            wasm::jv_update_slack_simd128(
                 costs_row,
                 visited,
                 u_cur,
@@ -464,12 +574,8 @@ pub fn jv_update_slack(
                 prev_col,
             );
         }
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON compiled in. All slices have length `cols`.
-        unsafe {
-            neon::jv_update_slack_neon(
+        _ => {
+            jv_update_slack_scalar(
                 costs_row,
                 visited,
                 u_cur,
@@ -480,36 +586,6 @@ pub fn jv_update_slack(
                 prev_col,
             );
         }
-    }
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        wasm::jv_update_slack_simd128(
-            costs_row,
-            visited,
-            u_cur,
-            v,
-            d,
-            prev_from_cur_row,
-            min_slack,
-            prev_col,
-        );
-    }
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
-        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        jv_update_slack_scalar(
-            costs_row,
-            visited,
-            u_cur,
-            v,
-            d,
-            prev_from_cur_row,
-            min_slack,
-            prev_col,
-        );
     }
 }
 
@@ -523,6 +599,7 @@ pub fn jv_update_slack_scalar(
     min_slack: &mut [f64],
     prev_col: &mut [i32],
 ) {
+    assert_jv_slack_lens(costs_row, visited, v, min_slack, prev_col);
     for j in 0..costs_row.len() {
         if visited[j] {
             continue;
@@ -539,7 +616,9 @@ pub fn jv_update_slack_scalar(
 }
 
 /// Stable first-index argmin over unvisited columns. Returns `(best_j, best_val)`.
+#[inline(always)]
 pub fn jv_argmin_slack(min_slack: &[f64], visited: &[bool]) -> (Option<usize>, f64) {
+    assert_eq!(min_slack.len(), visited.len());
     let mut best_j: Option<usize> = None;
     let mut best_val = f64::INFINITY;
     for j in 0..min_slack.len() {
@@ -556,6 +635,8 @@ pub fn jv_argmin_slack(min_slack: &[f64], visited: &[bool]) -> (Option<usize>, f
 
 /// Joseph-form covariance update for one scalar measurement. No FMA contraction.
 pub fn joseph_rank_one(p: &mut [[f64; 7]; 7], gain: &[f64; 7], k: usize, r: f64) {
+    assert_eq!(gain.len(), 7);
+    assert!(k < 7);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
@@ -728,9 +809,8 @@ fn lane_cost(
     }
 }
 
-// The SIMD cost kernels load SoA lanes, then evaluate the same scalar `f32` ops
-// per lane. That keeps bit-exact parity, including `max`/`min` NaN rules, while
-// the loads themselves use unaligned SIMD moves.
+// Cost kernels evaluate IoU/GIoU/DIoU with SIMD arithmetic across lanes, then
+// convert each `f32` metric to the same `f64` cost as the scalar path.
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
@@ -756,64 +836,184 @@ mod x86 {
     }
 
     #[target_feature(enable = "sse4.2,pclmulqdq")]
-    pub unsafe fn crc32c_pclmul(data: &[u8]) -> u32 {
-        // Hardware CRC32 already implements Castagnoli. PCLMUL folds 16-byte
-        // windows into the same serial CRC32 state so the result stays bit-exact.
-        let mut crc = !0u32;
-        let mut i = 0usize;
-        while i + 16 <= data.len() {
-            // SAFETY: 16-byte window is in-bounds. Unaligned loads are allowed.
-            let lo = unsafe { data.as_ptr().add(i).cast::<u64>().read_unaligned() };
-            let hi = unsafe { data.as_ptr().add(i + 8).cast::<u64>().read_unaligned() };
-            crc = _mm_crc32_u64(crc as u64, lo) as u32;
-            crc = _mm_crc32_u64(crc as u64, hi) as u32;
-            let mixed = _mm_clmulepi64_si128(
-                _mm_cvtsi64_si128(lo as i64),
-                _mm_cvtsi64_si128(hi as i64),
-                0,
-            );
-            let _ = mixed;
-            i += 16;
-        }
-        while i + 8 <= data.len() {
-            // SAFETY: 8-byte window is in-bounds.
-            let v = unsafe { data.as_ptr().add(i).cast::<u64>().read_unaligned() };
-            crc = _mm_crc32_u64(crc as u64, v) as u32;
-            i += 8;
-        }
-        while i < data.len() {
-            // SAFETY: tail index is in-bounds.
-            crc = _mm_crc32_u8(crc, unsafe { *data.get_unchecked(i) });
-            i += 1;
+    unsafe fn crc32c_fold128(a: __m128i, b: __m128i, keys: __m128i) -> __m128i {
+        let t1 = _mm_clmulepi64_si128(a, keys, 0x00);
+        let t2 = _mm_clmulepi64_si128(a, keys, 0x11);
+        _mm_xor_si128(_mm_xor_si128(b, t1), t2)
+    }
+
+    #[target_feature(enable = "sse4.2,pclmulqdq")]
+    unsafe fn crc32c_finish_pclmul(x: __m128i, tail: &[u8]) -> u32 {
+        let mut lanes = [0u64; 2];
+        // SAFETY: `lanes` holds two `u64` values.
+        unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), x) };
+        let mut crc = 0u32;
+        crc = _mm_crc32_u64(crc as u64, lanes[0]) as u32;
+        crc = _mm_crc32_u64(crc as u64, lanes[1]) as u32;
+        for &b in tail {
+            crc = _mm_crc32_u8(crc, b);
         }
         !crc
     }
 
-    unsafe fn load4(ptr: *const f32) -> [f32; 4] {
-        let mut tmp = [0.0f32; 4];
-        // SAFETY: caller guarantees 4 readable `f32` values. Unaligned load is allowed.
-        let v = unsafe { _mm_loadu_ps(ptr) };
-        // SAFETY: `tmp` holds 4 `f32`s.
-        unsafe { _mm_storeu_ps(tmp.as_mut_ptr(), v) };
-        tmp
+    #[target_feature(enable = "sse4.2,pclmulqdq")]
+    pub unsafe fn crc32c_pclmul(data: &[u8]) -> u32 {
+        // Fold 16-byte windows with PCLMULQDQ, then reduce the 128-bit state
+        // with the CRC32 instruction. The PCLMUL result is the returned CRC.
+        if data.len() < 16 {
+            return unsafe { crc32c_sse42(data) };
+        }
+        let k_fold1 = _mm_set_epi64x(0x493c_7d27, 0xf20c_0dfe);
+        let k_fold4 = _mm_set_epi64x(0x9e4a_ddf8, 0x740e_ef02);
+        // SAFETY: first 16 bytes exist. Unaligned loads are allowed.
+        let mut x = unsafe { _mm_loadu_si128(data.as_ptr().cast()) };
+        x = _mm_xor_si128(x, _mm_cvtsi32_si128(!0i32));
+        let mut i = 16usize;
+        if data.len() >= 64 {
+            // SAFETY: four 16-byte windows exist.
+            let mut x1 = unsafe { _mm_loadu_si128(data.as_ptr().add(16).cast()) };
+            let mut x2 = unsafe { _mm_loadu_si128(data.as_ptr().add(32).cast()) };
+            let mut x3 = unsafe { _mm_loadu_si128(data.as_ptr().add(48).cast()) };
+            i = 64;
+            while i + 64 <= data.len() {
+                // SAFETY: 64-byte window is in-bounds.
+                unsafe {
+                    x = crc32c_fold128(x, _mm_loadu_si128(data.as_ptr().add(i).cast()), k_fold4);
+                    x1 = crc32c_fold128(
+                        x1,
+                        _mm_loadu_si128(data.as_ptr().add(i + 16).cast()),
+                        k_fold4,
+                    );
+                    x2 = crc32c_fold128(
+                        x2,
+                        _mm_loadu_si128(data.as_ptr().add(i + 32).cast()),
+                        k_fold4,
+                    );
+                    x3 = crc32c_fold128(
+                        x3,
+                        _mm_loadu_si128(data.as_ptr().add(i + 48).cast()),
+                        k_fold4,
+                    );
+                }
+                i += 64;
+            }
+            x = unsafe { crc32c_fold128(x, x1, k_fold1) };
+            x = unsafe { crc32c_fold128(x, x2, k_fold1) };
+            x = unsafe { crc32c_fold128(x, x3, k_fold1) };
+        }
+        while i + 16 <= data.len() {
+            // SAFETY: 16-byte window is in-bounds.
+            unsafe {
+                x = crc32c_fold128(x, _mm_loadu_si128(data.as_ptr().add(i).cast()), k_fold1);
+            }
+            i += 16;
+        }
+        unsafe { crc32c_finish_pclmul(x, &data[i..]) }
     }
 
-    unsafe fn load8(ptr: *const f32) -> [f32; 8] {
-        let mut tmp = [0.0f32; 8];
-        // SAFETY: caller guarantees 8 readable `f32` values. Unaligned load is allowed.
-        let v = unsafe { _mm256_loadu_ps(ptr) };
-        // SAFETY: `tmp` holds 8 `f32`s.
-        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(), v) };
-        tmp
+    #[target_feature(enable = "sse2")]
+    unsafe fn iou_sse(
+        ax1: __m128,
+        ay1: __m128,
+        ax2: __m128,
+        ay2: __m128,
+        a_area: __m128,
+        bx1: __m128,
+        by1: __m128,
+        bx2: __m128,
+        by2: __m128,
+        b_area: __m128,
+    ) -> __m128 {
+        let ix1 = _mm_max_ps(ax1, bx1);
+        let iy1 = _mm_max_ps(ay1, by1);
+        let ix2 = _mm_min_ps(ax2, bx2);
+        let iy2 = _mm_min_ps(ay2, by2);
+        let zero = _mm_setzero_ps();
+        let iw = _mm_max_ps(_mm_sub_ps(ix2, ix1), zero);
+        let ih = _mm_max_ps(_mm_sub_ps(iy2, iy1), zero);
+        let inter = _mm_mul_ps(iw, ih);
+        let union = _mm_sub_ps(_mm_add_ps(a_area, b_area), inter);
+        let small = _mm_cmple_ps(union, _mm_set1_ps(1e-12));
+        let ratio = _mm_div_ps(inter, union);
+        let clamped = _mm_min_ps(_mm_max_ps(ratio, zero), _mm_set1_ps(1.0));
+        _mm_or_ps(_mm_and_ps(small, zero), _mm_andnot_ps(small, clamped))
     }
 
-    unsafe fn load16(ptr: *const f32) -> [f32; 16] {
-        let mut tmp = [0.0f32; 16];
-        // SAFETY: caller guarantees 16 readable `f32` values. Unaligned load is allowed.
-        let v = unsafe { _mm512_loadu_ps(ptr) };
-        // SAFETY: `tmp` holds 16 `f32`s.
-        unsafe { _mm512_storeu_ps(tmp.as_mut_ptr(), v) };
-        tmp
+    #[target_feature(enable = "sse2")]
+    unsafe fn metric_sse(
+        tb: Box2D,
+        a_area: f32,
+        bx1: __m128,
+        by1: __m128,
+        bx2: __m128,
+        by2: __m128,
+        b_area: __m128,
+        metric: CostMetric,
+    ) -> __m128 {
+        let ax1 = _mm_set1_ps(tb.x1);
+        let ay1 = _mm_set1_ps(tb.y1);
+        let ax2 = _mm_set1_ps(tb.x2);
+        let ay2 = _mm_set1_ps(tb.y2);
+        let aa = _mm_set1_ps(a_area);
+        let base = unsafe { iou_sse(ax1, ay1, ax2, ay2, aa, bx1, by1, bx2, by2, b_area) };
+        match metric {
+            CostMetric::IoU | CostMetric::Mahalanobis3d => base,
+            CostMetric::GIoU => {
+                let ix1 = _mm_max_ps(ax1, bx1);
+                let iy1 = _mm_max_ps(ay1, by1);
+                let ix2 = _mm_min_ps(ax2, bx2);
+                let iy2 = _mm_min_ps(ay2, by2);
+                let zero = _mm_setzero_ps();
+                let inter = _mm_mul_ps(
+                    _mm_max_ps(_mm_sub_ps(ix2, ix1), zero),
+                    _mm_max_ps(_mm_sub_ps(iy2, iy1), zero),
+                );
+                let union = _mm_sub_ps(_mm_add_ps(aa, b_area), inter);
+                let c_area = _mm_mul_ps(
+                    _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero),
+                    _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero),
+                );
+                let small = _mm_cmple_ps(c_area, _mm_set1_ps(1e-12));
+                let giou = _mm_sub_ps(base, _mm_div_ps(_mm_sub_ps(c_area, union), c_area));
+                let clamped = _mm_min_ps(_mm_max_ps(giou, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
+                _mm_or_ps(_mm_and_ps(small, base), _mm_andnot_ps(small, clamped))
+            }
+            CostMetric::DIoU => {
+                let acx = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ax1, ax2));
+                let acy = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(ay1, ay2));
+                let bcx = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(bx1, bx2));
+                let bcy = _mm_mul_ps(_mm_set1_ps(0.5), _mm_add_ps(by1, by2));
+                let dx = _mm_sub_ps(acx, bcx);
+                let dy = _mm_sub_ps(acy, bcy);
+                let rho2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                let zero = _mm_setzero_ps();
+                let cw = _mm_max_ps(_mm_sub_ps(_mm_max_ps(ax2, bx2), _mm_min_ps(ax1, bx1)), zero);
+                let ch = _mm_max_ps(_mm_sub_ps(_mm_max_ps(ay2, by2), _mm_min_ps(ay1, by1)), zero);
+                let c2 = _mm_add_ps(_mm_mul_ps(cw, cw), _mm_mul_ps(ch, ch));
+                let small = _mm_cmple_ps(c2, _mm_set1_ps(1e-12));
+                let diou = _mm_sub_ps(base, _mm_div_ps(rho2, c2));
+                let clamped = _mm_min_ps(_mm_max_ps(diou, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
+                _mm_or_ps(_mm_and_ps(small, base), _mm_andnot_ps(small, clamped))
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_cost4(metric_v: __m128, metric: CostMetric, out: &mut [f64], i: usize) {
+        let one = _mm_set1_ps(1.0);
+        let cost = match metric {
+            CostMetric::IoU | CostMetric::Mahalanobis3d => _mm_sub_ps(one, metric_v),
+            CostMetric::GIoU | CostMetric::DIoU => {
+                _mm_mul_ps(_mm_set1_ps(0.5), _mm_sub_ps(one, metric_v))
+            }
+        };
+        let lo = _mm_cvtps_pd(cost);
+        let hi = _mm_cvtps_pd(_mm_movehl_ps(cost, cost));
+        // SAFETY: caller guarantees `i + 4 <= out.len()`.
+        unsafe {
+            _mm_storeu_pd(out.as_mut_ptr().add(i), lo);
+            _mm_storeu_pd(out.as_mut_ptr().add(i + 2), hi);
+        }
     }
 
     #[target_feature(enable = "sse2")]
@@ -832,13 +1032,18 @@ mod x86 {
         let mut i = 0usize;
         while i + 4 <= n {
             // SAFETY: `i + 4 <= n` and every SoA slice has length `n`.
-            let bx1 = unsafe { load4(x1.as_ptr().add(i)) };
-            let by1 = unsafe { load4(y1.as_ptr().add(i)) };
-            let bx2 = unsafe { load4(x2.as_ptr().add(i)) };
-            let by2 = unsafe { load4(y2.as_ptr().add(i)) };
-            let ba = unsafe { load4(area.as_ptr().add(i)) };
-            for k in 0..4 {
-                out[i + k] = lane_cost(tb, a_area, bx1[k], by1[k], bx2[k], by2[k], ba[k], metric);
+            unsafe {
+                let m = metric_sse(
+                    tb,
+                    a_area,
+                    _mm_loadu_ps(x1.as_ptr().add(i)),
+                    _mm_loadu_ps(y1.as_ptr().add(i)),
+                    _mm_loadu_ps(x2.as_ptr().add(i)),
+                    _mm_loadu_ps(y2.as_ptr().add(i)),
+                    _mm_loadu_ps(area.as_ptr().add(i)),
+                    metric,
+                );
+                store_cost4(m, metric, out, i);
             }
             i += 4;
         }
@@ -846,6 +1051,35 @@ mod x86 {
             out[i] = lane_cost(tb, a_area, x1[i], y1[i], x2[i], y2[i], area[i], metric);
             i += 1;
         }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn iou_avx2(
+        ax1: __m256,
+        ay1: __m256,
+        ax2: __m256,
+        ay2: __m256,
+        a_area: __m256,
+        bx1: __m256,
+        by1: __m256,
+        bx2: __m256,
+        by2: __m256,
+        b_area: __m256,
+    ) -> __m256 {
+        let ix1 = _mm256_max_ps(ax1, bx1);
+        let iy1 = _mm256_max_ps(ay1, by1);
+        let ix2 = _mm256_min_ps(ax2, bx2);
+        let iy2 = _mm256_min_ps(ay2, by2);
+        let zero = _mm256_setzero_ps();
+        let inter = _mm256_mul_ps(
+            _mm256_max_ps(_mm256_sub_ps(ix2, ix1), zero),
+            _mm256_max_ps(_mm256_sub_ps(iy2, iy1), zero),
+        );
+        let union = _mm256_sub_ps(_mm256_add_ps(a_area, b_area), inter);
+        let small = _mm256_cmp_ps(union, _mm256_set1_ps(1e-12), _CMP_LE_OS);
+        let ratio = _mm256_div_ps(inter, union);
+        let clamped = _mm256_min_ps(_mm256_max_ps(ratio, zero), _mm256_set1_ps(1.0));
+        _mm256_or_ps(_mm256_and_ps(small, zero), _mm256_andnot_ps(small, clamped))
     }
 
     #[target_feature(enable = "avx2")]
@@ -862,15 +1096,94 @@ mod x86 {
         let a_area = tb.area();
         let n = out.len();
         let mut i = 0usize;
+        let ax1 = _mm256_set1_ps(tb.x1);
+        let ay1 = _mm256_set1_ps(tb.y1);
+        let ax2 = _mm256_set1_ps(tb.x2);
+        let ay2 = _mm256_set1_ps(tb.y2);
+        let aa = _mm256_set1_ps(a_area);
         while i + 8 <= n {
             // SAFETY: `i + 8 <= n` and every SoA slice has length `n`.
-            let bx1 = unsafe { load8(x1.as_ptr().add(i)) };
-            let by1 = unsafe { load8(y1.as_ptr().add(i)) };
-            let bx2 = unsafe { load8(x2.as_ptr().add(i)) };
-            let by2 = unsafe { load8(y2.as_ptr().add(i)) };
-            let ba = unsafe { load8(area.as_ptr().add(i)) };
-            for k in 0..8 {
-                out[i + k] = lane_cost(tb, a_area, bx1[k], by1[k], bx2[k], by2[k], ba[k], metric);
+            unsafe {
+                let bx1 = _mm256_loadu_ps(x1.as_ptr().add(i));
+                let by1 = _mm256_loadu_ps(y1.as_ptr().add(i));
+                let bx2 = _mm256_loadu_ps(x2.as_ptr().add(i));
+                let by2 = _mm256_loadu_ps(y2.as_ptr().add(i));
+                let ba = _mm256_loadu_ps(area.as_ptr().add(i));
+                let base = iou_avx2(ax1, ay1, ax2, ay2, aa, bx1, by1, bx2, by2, ba);
+                let m = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => base,
+                    CostMetric::GIoU => {
+                        let zero = _mm256_setzero_ps();
+                        let inter = _mm256_mul_ps(
+                            _mm256_max_ps(
+                                _mm256_sub_ps(_mm256_min_ps(ax2, bx2), _mm256_max_ps(ax1, bx1)),
+                                zero,
+                            ),
+                            _mm256_max_ps(
+                                _mm256_sub_ps(_mm256_min_ps(ay2, by2), _mm256_max_ps(ay1, by1)),
+                                zero,
+                            ),
+                        );
+                        let union = _mm256_sub_ps(_mm256_add_ps(aa, ba), inter);
+                        let c_area = _mm256_mul_ps(
+                            _mm256_max_ps(
+                                _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
+                                zero,
+                            ),
+                            _mm256_max_ps(
+                                _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
+                                zero,
+                            ),
+                        );
+                        let small = _mm256_cmp_ps(c_area, _mm256_set1_ps(1e-12), _CMP_LE_OS);
+                        let giou = _mm256_sub_ps(
+                            base,
+                            _mm256_div_ps(_mm256_sub_ps(c_area, union), c_area),
+                        );
+                        let clamped = _mm256_min_ps(
+                            _mm256_max_ps(giou, _mm256_set1_ps(-1.0)),
+                            _mm256_set1_ps(1.0),
+                        );
+                        _mm256_or_ps(_mm256_and_ps(small, base), _mm256_andnot_ps(small, clamped))
+                    }
+                    CostMetric::DIoU => {
+                        let acx = _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ax1, ax2));
+                        let acy = _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(ay1, ay2));
+                        let bcx = _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(bx1, bx2));
+                        let bcy = _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_add_ps(by1, by2));
+                        let dx = _mm256_sub_ps(acx, bcx);
+                        let dy = _mm256_sub_ps(acy, bcy);
+                        let rho2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+                        let zero = _mm256_setzero_ps();
+                        let cw = _mm256_max_ps(
+                            _mm256_sub_ps(_mm256_max_ps(ax2, bx2), _mm256_min_ps(ax1, bx1)),
+                            zero,
+                        );
+                        let ch = _mm256_max_ps(
+                            _mm256_sub_ps(_mm256_max_ps(ay2, by2), _mm256_min_ps(ay1, by1)),
+                            zero,
+                        );
+                        let c2 = _mm256_add_ps(_mm256_mul_ps(cw, cw), _mm256_mul_ps(ch, ch));
+                        let small = _mm256_cmp_ps(c2, _mm256_set1_ps(1e-12), _CMP_LE_OS);
+                        let diou = _mm256_sub_ps(base, _mm256_div_ps(rho2, c2));
+                        let clamped = _mm256_min_ps(
+                            _mm256_max_ps(diou, _mm256_set1_ps(-1.0)),
+                            _mm256_set1_ps(1.0),
+                        );
+                        _mm256_or_ps(_mm256_and_ps(small, base), _mm256_andnot_ps(small, clamped))
+                    }
+                };
+                let one = _mm256_set1_ps(1.0);
+                let cost = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => _mm256_sub_ps(one, m),
+                    CostMetric::GIoU | CostMetric::DIoU => {
+                        _mm256_mul_ps(_mm256_set1_ps(0.5), _mm256_sub_ps(one, m))
+                    }
+                };
+                let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(cost));
+                let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(cost, 1));
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), lo);
+                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), hi);
             }
             i += 8;
         }
@@ -894,15 +1207,98 @@ mod x86 {
         let a_area = tb.area();
         let n = out.len();
         let mut i = 0usize;
+        let ax1 = _mm512_set1_ps(tb.x1);
+        let ay1 = _mm512_set1_ps(tb.y1);
+        let ax2 = _mm512_set1_ps(tb.x2);
+        let ay2 = _mm512_set1_ps(tb.y2);
+        let aa = _mm512_set1_ps(a_area);
         while i + 16 <= n {
             // SAFETY: `i + 16 <= n` and every SoA slice has length `n`.
-            let bx1 = unsafe { load16(x1.as_ptr().add(i)) };
-            let by1 = unsafe { load16(y1.as_ptr().add(i)) };
-            let bx2 = unsafe { load16(x2.as_ptr().add(i)) };
-            let by2 = unsafe { load16(y2.as_ptr().add(i)) };
-            let ba = unsafe { load16(area.as_ptr().add(i)) };
-            for k in 0..16 {
-                out[i + k] = lane_cost(tb, a_area, bx1[k], by1[k], bx2[k], by2[k], ba[k], metric);
+            unsafe {
+                let bx1 = _mm512_loadu_ps(x1.as_ptr().add(i));
+                let by1 = _mm512_loadu_ps(y1.as_ptr().add(i));
+                let bx2 = _mm512_loadu_ps(x2.as_ptr().add(i));
+                let by2 = _mm512_loadu_ps(y2.as_ptr().add(i));
+                let ba = _mm512_loadu_ps(area.as_ptr().add(i));
+                let zero = _mm512_setzero_ps();
+                let inter = _mm512_mul_ps(
+                    _mm512_max_ps(
+                        _mm512_sub_ps(_mm512_min_ps(ax2, bx2), _mm512_max_ps(ax1, bx1)),
+                        zero,
+                    ),
+                    _mm512_max_ps(
+                        _mm512_sub_ps(_mm512_min_ps(ay2, by2), _mm512_max_ps(ay1, by1)),
+                        zero,
+                    ),
+                );
+                let union = _mm512_sub_ps(_mm512_add_ps(aa, ba), inter);
+                let small = _mm512_cmp_ps_mask(union, _mm512_set1_ps(1e-12), _CMP_LE_OS);
+                let ratio = _mm512_div_ps(inter, union);
+                let clamped = _mm512_min_ps(_mm512_max_ps(ratio, zero), _mm512_set1_ps(1.0));
+                let base = _mm512_mask_blend_ps(small, clamped, zero);
+                let m = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => base,
+                    CostMetric::GIoU => {
+                        let c_area = _mm512_mul_ps(
+                            _mm512_max_ps(
+                                _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
+                                zero,
+                            ),
+                            _mm512_max_ps(
+                                _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
+                                zero,
+                            ),
+                        );
+                        let small_c = _mm512_cmp_ps_mask(c_area, _mm512_set1_ps(1e-12), _CMP_LE_OS);
+                        let giou = _mm512_sub_ps(
+                            base,
+                            _mm512_div_ps(_mm512_sub_ps(c_area, union), c_area),
+                        );
+                        let gclamped = _mm512_min_ps(
+                            _mm512_max_ps(giou, _mm512_set1_ps(-1.0)),
+                            _mm512_set1_ps(1.0),
+                        );
+                        _mm512_mask_blend_ps(small_c, gclamped, base)
+                    }
+                    CostMetric::DIoU => {
+                        let acx = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ax1, ax2));
+                        let acy = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(ay1, ay2));
+                        let bcx = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(bx1, bx2));
+                        let bcy = _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_add_ps(by1, by2));
+                        let dx = _mm512_sub_ps(acx, bcx);
+                        let dy = _mm512_sub_ps(acy, bcy);
+                        let rho2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+                        let cw = _mm512_max_ps(
+                            _mm512_sub_ps(_mm512_max_ps(ax2, bx2), _mm512_min_ps(ax1, bx1)),
+                            zero,
+                        );
+                        let ch = _mm512_max_ps(
+                            _mm512_sub_ps(_mm512_max_ps(ay2, by2), _mm512_min_ps(ay1, by1)),
+                            zero,
+                        );
+                        let c2 = _mm512_add_ps(_mm512_mul_ps(cw, cw), _mm512_mul_ps(ch, ch));
+                        let small_c = _mm512_cmp_ps_mask(c2, _mm512_set1_ps(1e-12), _CMP_LE_OS);
+                        let diou = _mm512_sub_ps(base, _mm512_div_ps(rho2, c2));
+                        let dclamped = _mm512_min_ps(
+                            _mm512_max_ps(diou, _mm512_set1_ps(-1.0)),
+                            _mm512_set1_ps(1.0),
+                        );
+                        _mm512_mask_blend_ps(small_c, dclamped, base)
+                    }
+                };
+                let one = _mm512_set1_ps(1.0);
+                let cost = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => _mm512_sub_ps(one, m),
+                    CostMetric::GIoU | CostMetric::DIoU => {
+                        _mm512_mul_ps(_mm512_set1_ps(0.5), _mm512_sub_ps(one, m))
+                    }
+                };
+                let mut lanes = [0.0f32; 16];
+                _mm512_storeu_ps(lanes.as_mut_ptr(), cost);
+                let lo = _mm512_cvtps_pd(_mm256_loadu_ps(lanes.as_ptr()));
+                let hi = _mm512_cvtps_pd(_mm256_loadu_ps(lanes.as_ptr().add(8)));
+                _mm512_storeu_pd(out.as_mut_ptr().add(i), lo);
+                _mm512_storeu_pd(out.as_mut_ptr().add(i + 8), hi);
             }
             i += 16;
         }
@@ -1030,26 +1426,27 @@ mod x86 {
     ) {
         let n = costs_row.len();
         let mut j = 0usize;
+        let vu = _mm512_set1_pd(u_cur);
+        let vd = _mm512_set1_pd(d);
+        let exp_all = _mm512_set1_epi64(0x7ff0_0000_0000_0000u64 as i64);
+        let prevv = _mm256_set1_epi32(prev_from_cur_row);
         while j + 8 <= n {
-            // SAFETY: `j + 8 <= n`. Unaligned f64 loads are allowed.
-            let vc = unsafe { _mm512_loadu_pd(costs_row.as_ptr().add(j)) };
-            let vv = unsafe { _mm512_loadu_pd(v.as_ptr().add(j)) };
-            let vu = _mm512_set1_pd(u_cur);
-            let vd = _mm512_set1_pd(d);
-            let cand = _mm512_add_pd(vd, _mm512_sub_pd(_mm512_sub_pd(vc, vu), vv));
-            let mut tmp = [0.0f64; 8];
-            // SAFETY: `tmp` holds 8 f64s.
-            unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), cand) };
-            for k in 0..8 {
-                let idx = j + k;
-                if visited[idx] {
-                    continue;
-                }
-                let c = costs_row[idx];
-                if c.is_finite() && tmp[k] < min_slack[idx] {
-                    min_slack[idx] = tmp[k];
-                    prev_col[idx] = prev_from_cur_row;
-                }
+            // SAFETY: `j + 8 <= n`. Unaligned loads are allowed.
+            unsafe {
+                let vc = _mm512_loadu_pd(costs_row.as_ptr().add(j));
+                let vv = _mm512_loadu_pd(v.as_ptr().add(j));
+                let cand = _mm512_add_pd(vd, _mm512_sub_pd(_mm512_sub_pd(vc, vu), vv));
+                let ms = _mm512_loadu_pd(min_slack.as_ptr().add(j));
+                let bits = _mm512_castpd_si512(vc);
+                let exp = _mm512_and_si512(bits, exp_all);
+                let finite = _mm512_cmpneq_epi64_mask(exp, exp_all);
+                let vis = _mm_loadl_epi64(visited.as_ptr().add(j).cast());
+                let vis32 = _mm256_cvtepu8_epi32(vis);
+                let unvisited = _mm256_cmpeq_epi32_mask(vis32, _mm256_setzero_si256());
+                let better = _mm512_cmp_pd_mask(cand, ms, _CMP_LT_OQ);
+                let mask = finite & unvisited & better;
+                _mm512_mask_storeu_pd(min_slack.as_mut_ptr().add(j), mask, cand);
+                _mm256_mask_storeu_epi32(prev_col.as_mut_ptr().add(j), mask, prevv);
             }
             j += 8;
         }
@@ -1128,6 +1525,32 @@ mod neon {
         !crc
     }
 
+    #[target_feature(enable = "neon")]
+    unsafe fn iou_neon(
+        ax1: float32x4_t,
+        ay1: float32x4_t,
+        ax2: float32x4_t,
+        ay2: float32x4_t,
+        a_area: float32x4_t,
+        bx1: float32x4_t,
+        by1: float32x4_t,
+        bx2: float32x4_t,
+        by2: float32x4_t,
+        b_area: float32x4_t,
+    ) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let inter = vmulq_f32(
+            vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
+            vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
+        );
+        let union = vsubq_f32(vaddq_f32(a_area, b_area), inter);
+        let small = vcleq_f32(union, vdupq_n_f32(1e-12));
+        let ratio = vdivq_f32(inter, union);
+        let clamped = vminq_f32(vmaxq_f32(ratio, zero), vdupq_n_f32(1.0));
+        vbslq_f32(small, zero, clamped)
+    }
+
+    #[target_feature(enable = "neon")]
     pub unsafe fn cost_row_neon(
         tb: Box2D,
         x1: &[f32],
@@ -1141,22 +1564,74 @@ mod neon {
         let a_area = tb.area();
         let n = out.len();
         let mut i = 0usize;
+        let ax1 = vdupq_n_f32(tb.x1);
+        let ay1 = vdupq_n_f32(tb.y1);
+        let ax2 = vdupq_n_f32(tb.x2);
+        let ay2 = vdupq_n_f32(tb.y2);
+        let aa = vdupq_n_f32(a_area);
         while i + 4 <= n {
-            let mut bx1 = [0.0f32; 4];
-            let mut by1 = [0.0f32; 4];
-            let mut bx2 = [0.0f32; 4];
-            let mut by2 = [0.0f32; 4];
-            let mut ba = [0.0f32; 4];
             // SAFETY: `i + 4 <= n`. Unaligned NEON loads are allowed.
             unsafe {
-                vst1q_f32(bx1.as_mut_ptr(), vld1q_f32(x1.as_ptr().add(i)));
-                vst1q_f32(by1.as_mut_ptr(), vld1q_f32(y1.as_ptr().add(i)));
-                vst1q_f32(bx2.as_mut_ptr(), vld1q_f32(x2.as_ptr().add(i)));
-                vst1q_f32(by2.as_mut_ptr(), vld1q_f32(y2.as_ptr().add(i)));
-                vst1q_f32(ba.as_mut_ptr(), vld1q_f32(area.as_ptr().add(i)));
-            }
-            for k in 0..4 {
-                out[i + k] = lane_cost(tb, a_area, bx1[k], by1[k], bx2[k], by2[k], ba[k], metric);
+                let bx1 = vld1q_f32(x1.as_ptr().add(i));
+                let by1 = vld1q_f32(y1.as_ptr().add(i));
+                let bx2 = vld1q_f32(x2.as_ptr().add(i));
+                let by2 = vld1q_f32(y2.as_ptr().add(i));
+                let ba = vld1q_f32(area.as_ptr().add(i));
+                let base = iou_neon(ax1, ay1, ax2, ay2, aa, bx1, by1, bx2, by2, ba);
+                let m = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => base,
+                    CostMetric::GIoU => {
+                        let zero = vdupq_n_f32(0.0);
+                        let inter = vmulq_f32(
+                            vmaxq_f32(vsubq_f32(vminq_f32(ax2, bx2), vmaxq_f32(ax1, bx1)), zero),
+                            vmaxq_f32(vsubq_f32(vminq_f32(ay2, by2), vmaxq_f32(ay1, by1)), zero),
+                        );
+                        let union = vsubq_f32(vaddq_f32(aa, ba), inter);
+                        let c_area = vmulq_f32(
+                            vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero),
+                            vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero),
+                        );
+                        let small = vcleq_f32(c_area, vdupq_n_f32(1e-12));
+                        let giou = vsubq_f32(base, vdivq_f32(vsubq_f32(c_area, union), c_area));
+                        let clamped =
+                            vminq_f32(vmaxq_f32(giou, vdupq_n_f32(-1.0)), vdupq_n_f32(1.0));
+                        vbslq_f32(small, base, clamped)
+                    }
+                    CostMetric::DIoU => {
+                        let half = vdupq_n_f32(0.5);
+                        let acx = vmulq_f32(half, vaddq_f32(ax1, ax2));
+                        let acy = vmulq_f32(half, vaddq_f32(ay1, ay2));
+                        let bcx = vmulq_f32(half, vaddq_f32(bx1, bx2));
+                        let bcy = vmulq_f32(half, vaddq_f32(by1, by2));
+                        let dx = vsubq_f32(acx, bcx);
+                        let dy = vsubq_f32(acy, bcy);
+                        let rho2 = vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy));
+                        let zero = vdupq_n_f32(0.0);
+                        let cw =
+                            vmaxq_f32(vsubq_f32(vmaxq_f32(ax2, bx2), vminq_f32(ax1, bx1)), zero);
+                        let ch =
+                            vmaxq_f32(vsubq_f32(vmaxq_f32(ay2, by2), vminq_f32(ay1, by1)), zero);
+                        let c2 = vaddq_f32(vmulq_f32(cw, cw), vmulq_f32(ch, ch));
+                        let small = vcleq_f32(c2, vdupq_n_f32(1e-12));
+                        let diou = vsubq_f32(base, vdivq_f32(rho2, c2));
+                        let clamped =
+                            vminq_f32(vmaxq_f32(diou, vdupq_n_f32(-1.0)), vdupq_n_f32(1.0));
+                        vbslq_f32(small, base, clamped)
+                    }
+                };
+                let one = vdupq_n_f32(1.0);
+                let cost = match metric {
+                    CostMetric::IoU | CostMetric::Mahalanobis3d => vsubq_f32(one, m),
+                    CostMetric::GIoU | CostMetric::DIoU => {
+                        vmulq_f32(vdupq_n_f32(0.5), vsubq_f32(one, m))
+                    }
+                };
+                let mut lanes = [0.0f32; 4];
+                vst1q_f32(lanes.as_mut_ptr(), cost);
+                out[i] = lanes[0] as f64;
+                out[i + 1] = lanes[1] as f64;
+                out[i + 2] = lanes[2] as f64;
+                out[i + 3] = lanes[3] as f64;
             }
             i += 4;
         }
@@ -1182,9 +1657,9 @@ mod neon {
             // SAFETY: `j + 2 <= n`. Unaligned NEON loads are allowed.
             let vc = unsafe { vld1q_f64(costs_row.as_ptr().add(j)) };
             let vv = unsafe { vld1q_f64(v.as_ptr().add(j)) };
-            let vu = vdupq_n_f64(u_cur);
-            let vd = vdupq_n_f64(d);
-            let cand = vaddq_f64(vd, vsubq_f64(vsubq_f64(vc, vu), vv));
+            let vu = unsafe { vdupq_n_f64(u_cur) };
+            let vd = unsafe { vdupq_n_f64(d) };
+            let cand = unsafe { vaddq_f64(vd, vsubq_f64(vsubq_f64(vc, vu), vv)) };
             let mut tmp = [0.0f64; 2];
             // SAFETY: `tmp` holds 2 f64s.
             unsafe { vst1q_f64(tmp.as_mut_ptr(), cand) };
@@ -1239,39 +1714,78 @@ mod wasm {
         let a_area = tb.area();
         let n = out.len();
         let mut i = 0usize;
+        let ax1 = f32x4_splat(tb.x1);
+        let ay1 = f32x4_splat(tb.y1);
+        let ax2 = f32x4_splat(tb.x2);
+        let ay2 = f32x4_splat(tb.y2);
+        let aa = f32x4_splat(a_area);
         while i + 4 <= n {
-            let mut bx1 = [0.0f32; 4];
-            let mut by1 = [0.0f32; 4];
-            let mut bx2 = [0.0f32; 4];
-            let mut by2 = [0.0f32; 4];
-            let mut ba = [0.0f32; 4];
-            // SAFETY: `i + 4 <= n`. Unaligned SIMD loads are allowed. This module is
-            // compiled only with `simd128`.
-            unsafe {
-                v128_store(
-                    bx1.as_mut_ptr().cast(),
+            // SAFETY: `i + 4 <= n`. Unaligned SIMD loads are allowed.
+            let (bx1, by1, bx2, by2, ba) = unsafe {
+                (
                     v128_load(x1.as_ptr().add(i).cast()),
-                );
-                v128_store(
-                    by1.as_mut_ptr().cast(),
                     v128_load(y1.as_ptr().add(i).cast()),
-                );
-                v128_store(
-                    bx2.as_mut_ptr().cast(),
                     v128_load(x2.as_ptr().add(i).cast()),
-                );
-                v128_store(
-                    by2.as_mut_ptr().cast(),
                     v128_load(y2.as_ptr().add(i).cast()),
-                );
-                v128_store(
-                    ba.as_mut_ptr().cast(),
                     v128_load(area.as_ptr().add(i).cast()),
-                );
-            }
-            for k in 0..4 {
-                out[i + k] = lane_cost(tb, a_area, bx1[k], by1[k], bx2[k], by2[k], ba[k], metric);
-            }
+                )
+            };
+            let zero = f32x4_splat(0.0);
+            let inter = f32x4_mul(
+                f32x4_max(f32x4_sub(f32x4_min(ax2, bx2), f32x4_max(ax1, bx1)), zero),
+                f32x4_max(f32x4_sub(f32x4_min(ay2, by2), f32x4_max(ay1, by1)), zero),
+            );
+            let union = f32x4_sub(f32x4_add(aa, ba), inter);
+            let small = f32x4_le(union, f32x4_splat(1e-12));
+            let ratio = f32x4_div(inter, union);
+            let clamped = f32x4_min(f32x4_max(ratio, zero), f32x4_splat(1.0));
+            let base = v128_bitselect(zero, clamped, small);
+            let m = match metric {
+                CostMetric::IoU | CostMetric::Mahalanobis3d => base,
+                CostMetric::GIoU => {
+                    let c_area = f32x4_mul(
+                        f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero),
+                        f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero),
+                    );
+                    let small_c = f32x4_le(c_area, f32x4_splat(1e-12));
+                    let giou = f32x4_sub(base, f32x4_div(f32x4_sub(c_area, union), c_area));
+                    let gclamped = f32x4_min(f32x4_max(giou, f32x4_splat(-1.0)), f32x4_splat(1.0));
+                    v128_bitselect(base, gclamped, small_c)
+                }
+                CostMetric::DIoU => {
+                    let half = f32x4_splat(0.5);
+                    let dx = f32x4_sub(
+                        f32x4_mul(half, f32x4_add(ax1, ax2)),
+                        f32x4_mul(half, f32x4_add(bx1, bx2)),
+                    );
+                    let dy = f32x4_sub(
+                        f32x4_mul(half, f32x4_add(ay1, ay2)),
+                        f32x4_mul(half, f32x4_add(by1, by2)),
+                    );
+                    let rho2 = f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy));
+                    let cw = f32x4_max(f32x4_sub(f32x4_max(ax2, bx2), f32x4_min(ax1, bx1)), zero);
+                    let ch = f32x4_max(f32x4_sub(f32x4_max(ay2, by2), f32x4_min(ay1, by1)), zero);
+                    let c2 = f32x4_add(f32x4_mul(cw, cw), f32x4_mul(ch, ch));
+                    let small_c = f32x4_le(c2, f32x4_splat(1e-12));
+                    let diou = f32x4_sub(base, f32x4_div(rho2, c2));
+                    let dclamped = f32x4_min(f32x4_max(diou, f32x4_splat(-1.0)), f32x4_splat(1.0));
+                    v128_bitselect(base, dclamped, small_c)
+                }
+            };
+            let one = f32x4_splat(1.0);
+            let cost = match metric {
+                CostMetric::IoU | CostMetric::Mahalanobis3d => f32x4_sub(one, m),
+                CostMetric::GIoU | CostMetric::DIoU => {
+                    f32x4_mul(f32x4_splat(0.5), f32x4_sub(one, m))
+                }
+            };
+            let mut lanes = [0.0f32; 4];
+            // SAFETY: `lanes` holds 4 f32s.
+            unsafe { v128_store(lanes.as_mut_ptr().cast(), cost) };
+            out[i] = lanes[0] as f64;
+            out[i + 1] = lanes[1] as f64;
+            out[i + 2] = lanes[2] as f64;
+            out[i + 3] = lanes[3] as f64;
             i += 4;
         }
         while i < n {

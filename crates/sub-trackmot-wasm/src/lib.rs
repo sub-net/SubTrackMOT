@@ -63,7 +63,7 @@ impl TrackerWasm {
             ));
         }
         let mut dets = Vec::with_capacity(n_dets);
-        for c in flat_dets.chunks_exact(6) {
+        for c in flat_dets.as_chunks::<6>().0 {
             if !c[5].is_finite() || c[5] < 0.0 || c[5] > (u32::MAX as f32) {
                 return Err(JsValue::from_str(
                     "class_id must be a finite non-negative value",

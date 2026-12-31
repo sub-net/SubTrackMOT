@@ -369,6 +369,9 @@ fn validate_box_and_score(
     if x2 < x1 || y2 < y1 || !(0.0..=1.0).contains(&score) {
         return Err(TrackError::InvalidGeometry);
     }
+    if !(crate::cost::Box2D { x1, y1, x2, y2 }).is_valid() {
+        return Err(TrackError::InvalidGeometry);
+    }
     Ok(())
 }
 

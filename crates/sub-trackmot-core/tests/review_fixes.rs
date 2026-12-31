@@ -173,19 +173,23 @@ fn mahalanobis_3d_is_not_silent_iou() {
         "3D Mahalanobis cost must not equal 2D IoU cost"
     );
 
-    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+    let cfg = TrackerConfig {
         cost_metric: CostMetric::Mahalanobis3d,
         min_init_hits: 1,
         ..TrackerConfig::default()
-    });
+    };
+    assert_eq!(cfg.validate(), Err(TrackError::InvalidArgument));
+    assert!(FixedTracker::<8, 8>::try_new(cfg).is_err());
+
+    let mut tracker = FixedTracker::<8, 8>::new(cfg);
     let mut snaps = [empty_snap(); 8];
     let d = [det_at(10.0, 0.9)];
-    assert_eq!(tracker.update(&d, false, &mut snaps), 1);
-    let id = snaps[0].track_id;
-    assert_eq!(tracker.update(&d, false, &mut snaps), 2);
-    assert!(
-        snaps[0].track_id != id || snaps[1].track_id != id,
-        "Mahalanobis3d must not keep a 2D IoU match"
+    assert_eq!(tracker.update(&d, false, &mut snaps), 0);
+    assert_eq!(tracker.update(&d, false, &mut snaps), 0);
+    assert_eq!(
+        tracker.active_tracks(&mut snaps),
+        0,
+        "Mahalanobis3d must not spawn duplicate 2D tracks"
     );
 }
 
@@ -241,6 +245,32 @@ fn nan_inf_and_inverted_boxes_do_not_spawn() {
         class_id: 0,
     }];
     assert_eq!(tracker.update(&inverted, false, &mut out), 0);
+}
+
+#[test]
+fn extreme_finite_boxes_do_not_spawn_nonfinite_snapshots() {
+    let huge = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0e20,
+        y2: 1.0e20,
+    };
+    assert!(!huge.is_valid());
+    assert!(!huge.area().is_finite());
+
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 8];
+    let det = [Detection {
+        bbox: huge,
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&det, false, &mut out), 0);
+    assert_eq!(tracker.active_tracks(&mut out), 0);
 }
 
 #[test]
@@ -328,6 +358,47 @@ fn ocsort_restores_last_observation_before_virtual_replay() {
     let d = [det_at(10.0 + 9.0 * 4.0, 0.9)];
     assert_eq!(tracker.update(&d, false, &mut out), 1);
     assert_eq!(out[0].track_id, id);
+}
+
+#[test]
+fn ocsort_gap2_replay_includes_first_prediction() {
+    let z_prev = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    };
+    let z_curr = Box2D {
+        x1: 4.0,
+        y1: 0.0,
+        x2: 14.0,
+        y2: 10.0,
+    };
+    let virt = Box2D {
+        x1: 2.0,
+        y1: 0.0,
+        x2: 12.0,
+        y2: 10.0,
+    };
+    let mut got = KalmanBox::init(z_prev);
+    got.apply_virtual_trajectory(z_prev, z_curr, 2);
+
+    let mut expect = KalmanBox::init(z_prev);
+    expect.predict();
+    expect.update(virt);
+    expect.predict();
+    expect.update(z_curr);
+
+    assert_eq!(got.x[4].to_bits(), expect.x[4].to_bits());
+    assert!(
+        (got.x[4] - 1.99589443).abs() < 1e-8,
+        "gap-2 velocity {} must match the first-prediction replay",
+        got.x[4]
+    );
+    assert!(
+        (got.x[4] - 2.17548949).abs() > 1e-4,
+        "gap-2 velocity must not skip the first prediction"
+    );
 }
 
 #[test]

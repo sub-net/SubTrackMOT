@@ -77,7 +77,8 @@ void sub_trackmot_free(SubTrackerHandle *h);
 /*
  * costs covers rows * cols doubles. rows and cols must be <= 4096.
  * out_row_match covers rows int32 values. out_col_match covers cols int32 values.
- * The two match buffers must not overlap. All pointers must be aligned.
+ * costs, out_row_match, out_col_match, and out_total_cost must not overlap.
+ * Match outputs may be uninitialized. All pointers must be aligned.
  */
 int32_t sub_trackmot_solve_jv(
     const double *costs,

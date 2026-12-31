@@ -91,36 +91,218 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
         if cols == 0 {
             return Ok((rows as f64) * reject_cost);
         }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            if crate::simd::avx512_available() {
+                return Ok(unsafe {
+                    self.solve_validated_unchecked(
+                        costs,
+                        rows,
+                        cols,
+                        reject_cost,
+                        out_row_match,
+                        out_col_match,
+                    )
+                });
+            }
+        }
+        #[cfg(all(
+            feature = "simd",
+            not(all(target_arch = "x86_64", target_feature = "sse2"))
+        ))]
+        {
+            return Ok(unsafe {
+                self.solve_validated_unchecked(
+                    costs,
+                    rows,
+                    cols,
+                    reject_cost,
+                    out_row_match,
+                    out_col_match,
+                )
+            });
+        }
 
-        // Initialize feasible duals: u[r] <= reject_cost, u[r] + v[j] <= C[r, j], v[j] <= 0.
-        for (r, ur) in self.u.iter_mut().enumerate().take(rows) {
+        #[cfg(not(all(
+            feature = "simd",
+            not(all(target_arch = "x86_64", target_feature = "sse2"))
+        )))]
+        {
+            // Initialize feasible duals: u[r] <= reject_cost, u[r] + v[j] <= C[r, j], v[j] <= 0.
+            for (r, ur) in self.u.iter_mut().enumerate().take(rows) {
+                let mut min_c = reject_cost;
+                let base = r * cols;
+                for &val in &costs[base..base + cols] {
+                    if val.is_finite() && val < min_c {
+                        min_c = val;
+                    }
+                }
+                *ur = min_c;
+            }
+            self.v[..cols].fill(0.0);
+
+            for i in 0..rows {
+                self.min_slack[..cols].fill(f64::INFINITY);
+                self.prev_col[..cols].fill(-1);
+                self.visited_col[..cols].fill(false);
+
+                let mut cur_row = i;
+                let mut prev_from_cur_row: i32 = -1;
+                let mut d = 0.0f64;
+                let mut best_rej = reject_cost - self.u[i];
+                let mut rej_pred_col: i32 = -1;
+                let sink_is_reject: bool;
+                let sink_col: i32;
+
+                loop {
+                    let base = cur_row * cols;
+                    let u_cur = self.u[cur_row];
+                    let rej_cand = d + (reject_cost - u_cur);
+                    if rej_cand < best_rej {
+                        best_rej = rej_cand;
+                        rej_pred_col = prev_from_cur_row;
+                    }
+
+                    jv_expand_slack(
+                        &costs[base..base + cols],
+                        &self.visited_col[..cols],
+                        u_cur,
+                        &self.v[..cols],
+                        d,
+                        prev_from_cur_row,
+                        &mut self.min_slack[..cols],
+                        &mut self.prev_col[..cols],
+                    );
+                    let (best_j, best_val) =
+                        jv_pick_argmin(&self.min_slack[..cols], &self.visited_col[..cols]);
+
+                    match best_j {
+                        Some(j_star) if best_val < best_rej => {
+                            self.visited_col[j_star] = true;
+                            d = best_val;
+                            let matched_r = out_col_match[j_star];
+                            if matched_r < 0 {
+                                sink_is_reject = false;
+                                sink_col = j_star as i32;
+                                break;
+                            }
+                            cur_row = matched_r as usize;
+                            prev_from_cur_row = j_star as i32;
+                        }
+                        _ => {
+                            d = best_rej;
+                            sink_is_reject = true;
+                            sink_col = -1;
+                            break;
+                        }
+                    }
+                }
+
+                // Dual update preserving complementary slackness and implicit rejection bounds.
+                let delta = d;
+                self.u[i] += delta;
+                for j in 0..cols {
+                    if self.visited_col[j] {
+                        let slack = delta - self.min_slack[j];
+                        let matched_r = out_col_match[j];
+                        if matched_r >= 0 {
+                            self.u[matched_r as usize] += slack;
+                        }
+                        self.v[j] -= slack;
+                    }
+                }
+
+                // Augment matching along shortest path.
+                let mut c = if sink_is_reject {
+                    if rej_pred_col >= 0 {
+                        let old_r = out_col_match[rej_pred_col as usize] as usize;
+                        out_row_match[old_r] = -1;
+                    }
+                    rej_pred_col
+                } else {
+                    sink_col
+                };
+                while c >= 0 {
+                    let cu = c as usize;
+                    let pc = self.prev_col[cu];
+                    let pr = if pc < 0 {
+                        i
+                    } else {
+                        out_col_match[pc as usize] as usize
+                    };
+                    out_row_match[pr] = c;
+                    out_col_match[cu] = pr as i32;
+                    c = pc;
+                }
+            }
+
+            // Compute exact primal objective cost.
+            let mut total = 0.0f64;
+            for (r, &m) in out_row_match.iter().enumerate().take(rows) {
+                if m >= 0 {
+                    total += costs[r * cols + (m as usize)];
+                } else {
+                    total += reject_cost;
+                }
+            }
+            Ok(total)
+        }
+    }
+
+    /// Hot path after [`validate_jv_inputs`]. Caller guarantees dimensions and lengths.
+    #[cfg(feature = "simd")]
+    #[cfg_attr(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_feature(enable = "avx512f,avx512bw,avx512vl")
+    )]
+    unsafe fn solve_validated_unchecked(
+        &mut self,
+        costs: &[f64],
+        rows: usize,
+        cols: usize,
+        reject_cost: f64,
+        out_row_match: &mut [i32],
+        out_col_match: &mut [i32],
+    ) -> f64 {
+        for r in 0..rows {
             let mut min_c = reject_cost;
             let base = r * cols;
-            for &val in &costs[base..base + cols] {
+            for c in 0..cols {
+                let val = unsafe { *costs.get_unchecked(base + c) };
                 if val.is_finite() && val < min_c {
                     min_c = val;
                 }
             }
-            *ur = min_c;
+            unsafe {
+                *self.u.get_unchecked_mut(r) = min_c;
+            }
         }
-        self.v[..cols].fill(0.0);
+        for c in 0..cols {
+            unsafe {
+                *self.v.get_unchecked_mut(c) = 0.0;
+            }
+        }
 
         for i in 0..rows {
-            self.min_slack[..cols].fill(f64::INFINITY);
-            self.prev_col[..cols].fill(-1);
-            self.visited_col[..cols].fill(false);
+            for c in 0..cols {
+                unsafe {
+                    *self.min_slack.get_unchecked_mut(c) = f64::INFINITY;
+                    *self.prev_col.get_unchecked_mut(c) = -1;
+                    *self.visited_col.get_unchecked_mut(c) = false;
+                }
+            }
 
             let mut cur_row = i;
             let mut prev_from_cur_row: i32 = -1;
             let mut d = 0.0f64;
-            let mut best_rej = reject_cost - self.u[i];
+            let mut best_rej = reject_cost - unsafe { *self.u.get_unchecked(i) };
             let mut rej_pred_col: i32 = -1;
             let sink_is_reject: bool;
             let sink_col: i32;
 
             loop {
                 let base = cur_row * cols;
-                let u_cur = self.u[cur_row];
+                let u_cur = unsafe { *self.u.get_unchecked(cur_row) };
                 let rej_cand = d + (reject_cost - u_cur);
                 if rej_cand < best_rej {
                     best_rej = rej_cand;
@@ -128,23 +310,27 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
                 }
 
                 jv_expand_slack(
-                    &costs[base..base + cols],
-                    &self.visited_col[..cols],
+                    unsafe { costs.get_unchecked(base..base + cols) },
+                    unsafe { self.visited_col.get_unchecked(..cols) },
                     u_cur,
-                    &self.v[..cols],
+                    unsafe { self.v.get_unchecked(..cols) },
                     d,
                     prev_from_cur_row,
-                    &mut self.min_slack[..cols],
-                    &mut self.prev_col[..cols],
+                    unsafe { self.min_slack.get_unchecked_mut(..cols) },
+                    unsafe { self.prev_col.get_unchecked_mut(..cols) },
                 );
                 let (best_j, best_val) =
-                    jv_pick_argmin(&self.min_slack[..cols], &self.visited_col[..cols]);
+                    jv_pick_argmin(unsafe { self.min_slack.get_unchecked(..cols) }, unsafe {
+                        self.visited_col.get_unchecked(..cols)
+                    });
 
                 match best_j {
                     Some(j_star) if best_val < best_rej => {
-                        self.visited_col[j_star] = true;
+                        unsafe {
+                            *self.visited_col.get_unchecked_mut(j_star) = true;
+                        }
                         d = best_val;
-                        let matched_r = out_col_match[j_star];
+                        let matched_r = unsafe { *out_col_match.get_unchecked(j_star) };
                         if matched_r < 0 {
                             sink_is_reject = false;
                             sink_col = j_star as i32;
@@ -162,25 +348,32 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
                 }
             }
 
-            // Dual update preserving complementary slackness and implicit rejection bounds.
             let delta = d;
-            self.u[i] += delta;
+            unsafe {
+                *self.u.get_unchecked_mut(i) += delta;
+            }
             for j in 0..cols {
-                if self.visited_col[j] {
-                    let slack = delta - self.min_slack[j];
-                    let matched_r = out_col_match[j];
+                if unsafe { *self.visited_col.get_unchecked(j) } {
+                    let slack = delta - unsafe { *self.min_slack.get_unchecked(j) };
+                    let matched_r = unsafe { *out_col_match.get_unchecked(j) };
                     if matched_r >= 0 {
-                        self.u[matched_r as usize] += slack;
+                        unsafe {
+                            *self.u.get_unchecked_mut(matched_r as usize) += slack;
+                        }
                     }
-                    self.v[j] -= slack;
+                    unsafe {
+                        *self.v.get_unchecked_mut(j) -= slack;
+                    }
                 }
             }
 
-            // Augment matching along shortest path.
             let mut c = if sink_is_reject {
                 if rej_pred_col >= 0 {
-                    let old_r = out_col_match[rej_pred_col as usize] as usize;
-                    out_row_match[old_r] = -1;
+                    let old_r =
+                        unsafe { *out_col_match.get_unchecked(rej_pred_col as usize) } as usize;
+                    unsafe {
+                        *out_row_match.get_unchecked_mut(old_r) = -1;
+                    }
                 }
                 rej_pred_col
             } else {
@@ -188,32 +381,34 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
             };
             while c >= 0 {
                 let cu = c as usize;
-                let pc = self.prev_col[cu];
+                let pc = unsafe { *self.prev_col.get_unchecked(cu) };
                 let pr = if pc < 0 {
                     i
                 } else {
-                    out_col_match[pc as usize] as usize
+                    unsafe { *out_col_match.get_unchecked(pc as usize) as usize }
                 };
-                out_row_match[pr] = c;
-                out_col_match[cu] = pr as i32;
+                unsafe {
+                    *out_row_match.get_unchecked_mut(pr) = c;
+                    *out_col_match.get_unchecked_mut(cu) = pr as i32;
+                }
                 c = pc;
             }
         }
 
-        // Compute exact primal objective cost.
         let mut total = 0.0f64;
-        for (r, &m) in out_row_match.iter().enumerate().take(rows) {
+        for r in 0..rows {
+            let m = unsafe { *out_row_match.get_unchecked(r) };
             if m >= 0 {
-                total += costs[r * cols + (m as usize)];
+                total += unsafe { *costs.get_unchecked(r * cols + m as usize) };
             } else {
                 total += reject_cost;
             }
         }
-        Ok(total)
+        total
     }
 }
 
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn jv_expand_slack(
     costs_row: &[f64],
@@ -256,7 +451,7 @@ fn jv_expand_slack(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn jv_pick_argmin(min_slack: &[f64], visited: &[bool]) -> (Option<usize>, f64) {
     #[cfg(feature = "simd")]
     {

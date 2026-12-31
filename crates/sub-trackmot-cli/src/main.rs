@@ -1,7 +1,8 @@
 //! Command-line tool for `SubTrackMOT` (`track`, `eval`, `info`, `verify`, `bench`).
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -16,16 +17,16 @@ const MAX_STM1_FILE_BYTES: u64 =
     (HEADER_BYTES as u64) + (MAX_PAYLOAD_BYTES as u64) + (TRAILER_BYTES as u64);
 
 fn read_stm1_file(path: &str) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
-    if meta.len() > MAX_STM1_FILE_BYTES {
+    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut raw = Vec::new();
+    file.take(MAX_STM1_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if raw.len() as u64 > MAX_STM1_FILE_BYTES {
         return Err(format!(
             "file {path} is {} bytes; STM1 max is {MAX_STM1_FILE_BYTES}",
-            meta.len()
+            raw.len()
         ));
-    }
-    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-    if raw.len() as u64 > MAX_STM1_FILE_BYTES {
-        return Err(format!("file {path} grew past the STM1 size cap"));
     }
     Ok(raw)
 }
@@ -238,6 +239,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut rm = [-1i32; 200];
     let mut cm = [-1i32; 100];
     let iters = 200usize;
+    for _ in 0..80 {
+        let _ = ws.solve(&costs, 64, 64, 0.85, &mut rm[..64], &mut cm[..64]);
+    }
     let t0 = Instant::now();
     for _ in 0..iters {
         let _ = ws.solve(&costs, 64, 64, 0.85, &mut rm[..64], &mut cm[..64]);
@@ -299,6 +303,9 @@ fn bench_jv(rows: usize, cols: usize, iters: usize) -> f64 {
     }
     let mut rm = [-1i32; 200];
     let mut cm = [-1i32; 100];
+    for _ in 0..40 {
+        let _ = ws.solve(&costs, rows, cols, 0.85, &mut rm[..rows], &mut cm[..cols]);
+    }
     let t0 = Instant::now();
     for _ in 0..iters {
         let _ = ws.solve(&costs, rows, cols, 0.85, &mut rm[..rows], &mut cm[..cols]);

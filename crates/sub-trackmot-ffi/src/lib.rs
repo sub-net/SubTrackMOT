@@ -213,10 +213,8 @@ pub unsafe extern "C" fn sub_trackmot_update(
         ];
         let n = handle.0.update(&det_vec, low_res_frame != 0, &mut snaps);
         if n > 0 {
-            // SAFETY: `out_tracks` is non-null, aligned, and covers `n <= out_n` elements.
-            let out_slice = unsafe { slice::from_raw_parts_mut(out_tracks, n) };
-            for (dst, s) in out_slice.iter_mut().zip(&snaps[..n]) {
-                *dst = SubTrack {
+            for (i, s) in snaps[..n].iter().enumerate() {
+                let rec = SubTrack {
                     track_id: s.track_id,
                     x1: s.bbox.x1,
                     y1: s.bbox.y1,
@@ -232,6 +230,9 @@ pub unsafe extern "C" fn sub_trackmot_update(
                     state: s.state as u8,
                     reserved: 0,
                 };
+                // SAFETY: `out_tracks` is non-null, aligned, and covers `n <= out_n`
+                // elements. C output memory may be uninitialized, so write by pointer.
+                unsafe { ptr::write(out_tracks.add(i), rec) };
             }
         }
         // SAFETY: `out_count` is non-null and aligned.
@@ -265,9 +266,10 @@ pub unsafe extern "C" fn sub_trackmot_free(h: *mut SubTrackerHandle) {
 /// - `out_row_match` must be aligned for `i32` and cover `rows` elements.
 /// - `out_col_match` must be aligned for `i32` and cover `cols` elements.
 /// - `out_total_cost` must be aligned for `f64`.
-/// - `out_row_match` and `out_col_match` must not overlap.
+/// - `costs`, `out_row_match`, `out_col_match`, and `out_total_cost` must not overlap.
 /// - Byte lengths of every buffer must be `<= isize::MAX`.
 /// - `rows` and `cols` must be `<= 4096`.
+/// - Match outputs may be uninitialized; this function writes every used slot.
 #[no_mangle]
 pub unsafe extern "C" fn sub_trackmot_solve_jv(
     costs: *const f64,
@@ -305,42 +307,68 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
         set_error("unaligned pointer or length exceeds isize::MAX");
         return SUB_TRACKMOT_ERR_ARG;
     }
+    let cost_bytes = len.saturating_mul(core::mem::size_of::<f64>());
     let row_bytes = rows.saturating_mul(core::mem::size_of::<i32>());
     let col_bytes = cols.saturating_mul(core::mem::size_of::<i32>());
+    let total_bytes = core::mem::size_of::<f64>();
     if ranges_overlap(
         out_row_match as *const u8,
         row_bytes,
         out_col_match as *const u8,
         col_bytes,
+    ) || ranges_overlap(
+        costs as *const u8,
+        cost_bytes,
+        out_row_match as *const u8,
+        row_bytes,
+    ) || ranges_overlap(
+        costs as *const u8,
+        cost_bytes,
+        out_col_match as *const u8,
+        col_bytes,
+    ) || ranges_overlap(
+        costs as *const u8,
+        cost_bytes,
+        out_total_cost as *const u8,
+        total_bytes,
+    ) || ranges_overlap(
+        out_row_match as *const u8,
+        row_bytes,
+        out_total_cost as *const u8,
+        total_bytes,
+    ) || ranges_overlap(
+        out_col_match as *const u8,
+        col_bytes,
+        out_total_cost as *const u8,
+        total_bytes,
     ) {
-        set_error("row and column match buffers overlap");
+        set_error("JV input and output buffers overlap");
         return SUB_TRACKMOT_ERR_ARG;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let c_slice = if len == 0 {
             &[]
         } else {
-            // SAFETY: `costs` is non-null, aligned, and covers `len` elements.
+            // SAFETY: `costs` is non-null, aligned, covers `len` elements, and does
+            // not overlap the output buffers.
             unsafe { slice::from_raw_parts(costs, len) }
         };
-        let rm = if rows == 0 {
-            &mut []
-        } else {
+        let mut rm = vec![-1i32; rows];
+        let mut cm = vec![-1i32; cols];
+        validate_jv_inputs(c_slice, rows, cols, reject_cost, &rm, &cm)?;
+        let total = solve_rect_jv(c_slice, rows, cols, reject_cost, &mut rm, &mut cm)?;
+        if rows > 0 {
             // SAFETY: `out_row_match` is non-null, aligned, covers `rows` elements,
-            // and does not overlap `out_col_match`.
-            unsafe { slice::from_raw_parts_mut(out_row_match, rows) }
-        };
-        let cm = if cols == 0 {
-            &mut []
-        } else {
+            // and does not overlap the other buffers. C memory may be uninitialized.
+            unsafe { ptr::copy_nonoverlapping(rm.as_ptr(), out_row_match, rows) };
+        }
+        if cols > 0 {
             // SAFETY: `out_col_match` is non-null, aligned, covers `cols` elements,
-            // and does not overlap `out_row_match`.
-            unsafe { slice::from_raw_parts_mut(out_col_match, cols) }
-        };
-        validate_jv_inputs(c_slice, rows, cols, reject_cost, rm, cm)?;
-        let total = solve_rect_jv(c_slice, rows, cols, reject_cost, rm, cm)?;
-        // SAFETY: `out_total_cost` is non-null and aligned.
-        unsafe { *out_total_cost = total };
+            // and does not overlap the other buffers. C memory may be uninitialized.
+            unsafe { ptr::copy_nonoverlapping(cm.as_ptr(), out_col_match, cols) };
+        }
+        // SAFETY: `out_total_cost` is non-null, aligned, and does not overlap.
+        unsafe { ptr::write(out_total_cost, total) };
         Ok::<(), sub_trackmot_core::TrackError>(())
     }));
     match res {
@@ -407,5 +435,70 @@ mod tests {
     fn mahalanobis_metric_is_rejected_at_new() {
         let h = sub_trackmot_new(0, 3);
         assert!(h.is_null());
+    }
+
+    #[test]
+    fn cost_buffer_overlap_with_row_match_is_rejected() {
+        let mut buf = [0u8; 64];
+        let costs = buf.as_ptr() as *const f64;
+        let mut total = 0.0f64;
+        let rc = unsafe {
+            sub_trackmot_solve_jv(
+                costs,
+                2,
+                3,
+                0.5,
+                buf.as_mut_ptr() as *mut i32,
+                buf.as_mut_ptr().add(16) as *mut i32,
+                &mut total,
+            )
+        };
+        assert_eq!(rc, SUB_TRACKMOT_ERR_ARG);
+    }
+
+    #[test]
+    fn cost_buffer_overlap_with_col_match_is_rejected() {
+        let mut buf = [0u8; 64];
+        let costs = buf.as_ptr() as *const f64;
+        let mut rm = [-1i32; 2];
+        let mut total = 0.0f64;
+        let rc = unsafe {
+            sub_trackmot_solve_jv(
+                costs,
+                2,
+                3,
+                0.5,
+                rm.as_mut_ptr(),
+                buf.as_mut_ptr() as *mut i32,
+                &mut total,
+            )
+        };
+        assert_eq!(rc, SUB_TRACKMOT_ERR_ARG);
+    }
+
+    #[test]
+    fn uninitialized_match_outputs_are_written() {
+        let costs = [0.2f64, 0.9, 0.8, 0.1, 0.9, 0.9];
+        let mut rm = [core::mem::MaybeUninit::<i32>::uninit(); 2];
+        let mut cm = [core::mem::MaybeUninit::<i32>::uninit(); 3];
+        let mut total = core::mem::MaybeUninit::<f64>::uninit();
+        let rc = unsafe {
+            sub_trackmot_solve_jv(
+                costs.as_ptr(),
+                2,
+                3,
+                0.5,
+                rm.as_mut_ptr().cast::<i32>(),
+                cm.as_mut_ptr().cast::<i32>(),
+                total.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SUB_TRACKMOT_OK);
+        let rm0 = unsafe { rm[0].assume_init() };
+        let rm1 = unsafe { rm[1].assume_init() };
+        let total = unsafe { total.assume_init() };
+        assert_eq!(rm0, -1);
+        assert_eq!(rm1, 0);
+        assert!((total - 0.6).abs() < 1e-9);
     }
 }

@@ -110,26 +110,30 @@ impl KalmanBox {
     /// accumulated covariance drift.
     ///
     /// The caller must restore the last observed filter state before this call.
-    /// Replay then applies `gap - 1` virtual updates from that restored state.
+    /// Replay starts with the first prediction that follows that restored state,
+    /// then applies `gap - 1` virtual updates and the real observation.
     pub fn apply_virtual_trajectory(&mut self, z_prev: Box2D, z_curr: Box2D, gap: u16) {
         if gap <= 1 {
             self.update(z_curr);
             return;
         }
         let steps = gap as f64;
-        for step in 1..gap {
-            let a = (step as f64) / steps;
-            let b = 1.0 - a;
-            let virt = Box2D {
-                x1: (b * z_prev.x1 as f64 + a * z_curr.x1 as f64) as f32,
-                y1: (b * z_prev.y1 as f64 + a * z_curr.y1 as f64) as f32,
-                x2: (b * z_prev.x2 as f64 + a * z_curr.x2 as f64) as f32,
-                y2: (b * z_prev.y2 as f64 + a * z_curr.y2 as f64) as f32,
-            };
-            self.update(virt);
+        for step in 1..=gap {
             self.predict();
+            if step < gap {
+                let a = (step as f64) / steps;
+                let b = 1.0 - a;
+                let virt = Box2D {
+                    x1: (b * z_prev.x1 as f64 + a * z_curr.x1 as f64) as f32,
+                    y1: (b * z_prev.y1 as f64 + a * z_curr.y1 as f64) as f32,
+                    x2: (b * z_prev.x2 as f64 + a * z_curr.x2 as f64) as f32,
+                    y2: (b * z_prev.y2 as f64 + a * z_curr.y2 as f64) as f32,
+                };
+                self.update(virt);
+            } else {
+                self.update(z_curr);
+            }
         }
-        self.update(z_curr);
     }
 }
 

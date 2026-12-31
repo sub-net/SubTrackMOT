@@ -37,15 +37,24 @@ impl Box2D {
         (0.5 * (self.x1 + self.x2), 0.5 * (self.y1 + self.y2))
     }
 
-    /// Return `true` when every edge is finite and the box is not inverted.
+    /// Return `true` when every edge is finite, the box is not inverted, and
+    /// width, height, area, and center stay finite in `f32`.
     #[inline]
     pub fn is_valid(self) -> bool {
-        self.x1.is_finite()
+        if !(self.x1.is_finite()
             && self.y1.is_finite()
             && self.x2.is_finite()
             && self.y2.is_finite()
             && self.x2 >= self.x1
-            && self.y2 >= self.y1
+            && self.y2 >= self.y1)
+        {
+            return false;
+        }
+        let w = self.width();
+        let h = self.height();
+        let area = w * h;
+        let (cx, cy) = self.center();
+        w.is_finite() && h.is_finite() && area.is_finite() && cx.is_finite() && cy.is_finite()
     }
 
     /// Construct from `[cx, cy, area, aspect_ratio]`.
