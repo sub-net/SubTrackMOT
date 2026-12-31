@@ -270,8 +270,8 @@ fn bytetrack_recovers_low_score_and_cost_simd_parity() {
     for metric in [CostMetric::IoU, CostMetric::GIoU, CostMetric::DIoU] {
         let mut a = [0.0f64; 10];
         let mut b = [0.0f64; 10];
-        compute_cost_matrix_into(&t, &d, metric, &mut a);
-        compute_cost_matrix_scalar(&t, &d, metric, &mut b);
+        compute_cost_matrix_into(&t, &d, metric, &mut a).unwrap();
+        compute_cost_matrix_scalar(&t, &d, metric, &mut b).unwrap();
         assert_eq!(a, b);
     }
     let m2 = mahalanobis_3d_sq(
@@ -314,13 +314,12 @@ fn stm1_roundtrip_and_adversarial_rejections() {
     assert_eq!(dh, hdr);
     assert_eq!(db, &body);
 
-    // Inverted box rejected.
+    // Inverted box rejected at encode and at decode.
     let mut bad_body = body;
     bad_body[0..4].copy_from_slice(&90.0f32.to_le_bytes());
     let mut bad_frame = [0u8; HEADER_BYTES + DET_RECORD_2D_BYTES + TRAILER_BYTES];
-    encode_stm1_frame(&hdr, &bad_body, &mut bad_frame).unwrap();
     assert_eq!(
-        decode_stm1_frame(&bad_frame),
+        encode_stm1_frame(&hdr, &bad_body, &mut bad_frame),
         Err(TrackError::InvalidGeometry)
     );
 

@@ -249,6 +249,7 @@ pub fn encode_stm1_frame(
     if body.len() != hdr.payload_len as usize {
         return Err(TrackError::LengthMismatch);
     }
+    validate_record_payload(hdr, body)?;
     let total = HEADER_BYTES
         .checked_add(body.len())
         .and_then(|v| v.checked_add(TRAILER_BYTES))
@@ -276,6 +277,9 @@ pub fn decode_stm1_frame(src: &[u8]) -> Result<(StmHeader, &[u8]), TrackError> {
     if src.len() < total {
         return Err(TrackError::Truncated);
     }
+    if src.len() != total {
+        return Err(TrackError::LengthMismatch);
+    }
     let body = &src[HEADER_BYTES..body_end];
     let stored = u32::from_le_bytes([
         src[body_end],
@@ -286,9 +290,19 @@ pub fn decode_stm1_frame(src: &[u8]) -> Result<(StmHeader, &[u8]), TrackError> {
     if crc32c(body) != stored {
         return Err(TrackError::PayloadCrcMismatch);
     }
-    // Validate record geometry, scores, and enum tags in place.
+    validate_record_payload(&hdr, body)?;
+    Ok((hdr, body))
+}
+
+fn validate_record_payload(hdr: &StmHeader, body: &[u8]) -> Result<(), TrackError> {
     let stride = hdr.record_stride();
     let has_3d = (hdr.flags & FLAG_HAS_3D_BOX) != 0;
+    if body.len() != hdr.payload_len as usize {
+        return Err(TrackError::LengthMismatch);
+    }
+    if stride == 0 || !body.len().is_multiple_of(stride) {
+        return Err(TrackError::LengthMismatch);
+    }
     for chunk in body.chunks_exact(stride) {
         match hdr.record_kind {
             RecordKind::Detections => {
@@ -298,6 +312,10 @@ pub fn decode_stm1_frame(src: &[u8]) -> Result<(StmHeader, &[u8]), TrackError> {
                 let y2 = read_f32(chunk, 12);
                 let score = read_f32(chunk, 16);
                 validate_box_and_score(x1, y1, x2, y2, score)?;
+                // Bytes 20-23 hold `class_id`. Bytes 24-27 are reserved and must be zero.
+                if chunk[24] != 0 || chunk[25] != 0 || chunk[26] != 0 || chunk[27] != 0 {
+                    return Err(TrackError::NonZeroReserved);
+                }
                 if has_3d {
                     validate_3d_ext(&chunk[DET_RECORD_2D_BYTES..])?;
                 }
@@ -324,7 +342,7 @@ pub fn decode_stm1_frame(src: &[u8]) -> Result<(StmHeader, &[u8]), TrackError> {
             }
         }
     }
-    Ok((hdr, body))
+    Ok(())
 }
 
 #[inline]

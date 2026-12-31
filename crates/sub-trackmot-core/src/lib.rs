@@ -15,8 +15,8 @@ pub mod kalman;
 pub mod tracker;
 
 pub use cost::{
-    compute_cost_matrix_into, compute_cost_matrix_scalar, diou, giou, iou, mahalanobis_3d_sq,
-    Box2D, Box3D,
+    compute_cost_matrix_into, compute_cost_matrix_mahalanobis_3d, compute_cost_matrix_scalar, diou,
+    giou, iou, mahalanobis_3d_cost, mahalanobis_3d_sq, Box2D, Box3D,
 };
 pub use crc32c::crc32c;
 pub use error::TrackError;
@@ -28,6 +28,9 @@ pub use format::{
 };
 #[cfg(feature = "alloc")]
 pub use jv::solve_rect_jv;
-pub use jv::JvWorkspace;
+pub use jv::{validate_jv_inputs, JvWorkspace, MAX_JV_ABS_COST, MAX_JV_DIM};
 pub use kalman::{ocm_direction_cost, KalmanBox};
-pub use tracker::{mr2_rescore_union, Detection, FixedTracker, TrackSnapshot, TrackerConfig};
+pub use tracker::{
+    detection_is_valid, mr2_rescore_union, Detection, FixedTracker, TrackSnapshot, TrackerConfig,
+    DEFAULT_DT_S, MAX_NOSTD_PAIRS,
+};

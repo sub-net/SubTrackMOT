@@ -6,6 +6,38 @@
 
 use crate::error::TrackError;
 
+/// Maximum rows or columns accepted by the rectangular JV solver.
+pub const MAX_JV_DIM: usize = 4096;
+/// Absolute bound on finite JV costs and `reject_cost` so reduced costs cannot overflow.
+pub const MAX_JV_ABS_COST: f64 = 1.0e12;
+
+/// Validate JV dimensions, buffer lengths, `reject_cost`, and the finite cost domain.
+pub fn validate_jv_inputs(
+    costs: &[f64],
+    rows: usize,
+    cols: usize,
+    reject_cost: f64,
+    out_row_match: &[i32],
+    out_col_match: &[i32],
+) -> Result<usize, TrackError> {
+    if rows > MAX_JV_DIM || cols > MAX_JV_DIM {
+        return Err(TrackError::LimitExceeded);
+    }
+    if !reject_cost.is_finite() || reject_cost.abs() > MAX_JV_ABS_COST {
+        return Err(TrackError::InvalidArgument);
+    }
+    let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
+    if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
+        return Err(TrackError::OutputTooSmall);
+    }
+    for &val in &costs[..need] {
+        if val.is_finite() && val.abs() > MAX_JV_ABS_COST {
+            return Err(TrackError::InvalidArgument);
+        }
+    }
+    Ok(need)
+}
+
 /// Reusable zero-allocation workspace for rectangular Jonker-Volgenant assignment.
 pub struct JvWorkspace<const MAX_M: usize, const MAX_N: usize> {
     pub u: [f64; MAX_M],
@@ -50,13 +82,7 @@ impl<const MAX_M: usize, const MAX_N: usize> JvWorkspace<MAX_M, MAX_N> {
         if rows > MAX_M || cols > MAX_N {
             return Err(TrackError::LimitExceeded);
         }
-        if !reject_cost.is_finite() {
-            return Err(TrackError::InvalidArgument);
-        }
-        let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
-        if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
-            return Err(TrackError::OutputTooSmall);
-        }
+        validate_jv_inputs(costs, rows, cols, reject_cost, out_row_match, out_col_match)?;
         out_row_match[..rows].fill(-1);
         out_col_match[..cols].fill(-1);
         if rows == 0 {
@@ -205,13 +231,7 @@ pub fn solve_rect_jv(
     out_col_match: &mut [i32],
 ) -> Result<f64, TrackError> {
     use alloc::vec;
-    if !reject_cost.is_finite() {
-        return Err(TrackError::InvalidArgument);
-    }
-    let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
-    if costs.len() < need || out_row_match.len() < rows || out_col_match.len() < cols {
-        return Err(TrackError::OutputTooSmall);
-    }
+    validate_jv_inputs(costs, rows, cols, reject_cost, out_row_match, out_col_match)?;
     out_row_match[..rows].fill(-1);
     out_col_match[..cols].fill(-1);
     if rows == 0 {

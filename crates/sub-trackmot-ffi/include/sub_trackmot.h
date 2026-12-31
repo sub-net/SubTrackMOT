@@ -15,6 +15,11 @@ extern "C" {
 #define SUB_TRACKMOT_ERR_ARG 2
 #define SUB_TRACKMOT_ERR_PANIC 3
 
+#define SUB_TRACKMOT_MAX_DETS 128
+#define SUB_TRACKMOT_MAX_TRACKS 128
+#define SUB_TRACKMOT_MAX_JV_DIM 4096
+
+/* SubDetection is 24 bytes. SubTrack is 48 bytes. Both use C ABI alignment. */
 typedef struct SubDetection {
     float x1;
     float y1;
@@ -44,8 +49,20 @@ typedef struct SubTrack {
 typedef struct SubTrackerHandle SubTrackerHandle;
 
 const char *sub_trackmot_version(void);
+
+/* last_error stays valid until the next FFI call on the same thread. Do not free it. */
 const char *sub_trackmot_last_error(void);
+
+/* cost_metric 3 (Mahalanobis3d) is rejected: this handle tracks 2D boxes only. */
 SubTrackerHandle *sub_trackmot_new(uint8_t mode, uint8_t cost_metric);
+
+/*
+ * Pointers must be aligned for their element types.
+ * Byte lengths must be <= SIZE_MAX/2 (isize::MAX on the Rust side).
+ * dets covers min(det_count, 128) records. Extra detections are ignored.
+ * out_tracks covers min(max_tracks, 128) records.
+ * dets and out_tracks must not overlap.
+ */
 int32_t sub_trackmot_update(
     SubTrackerHandle *h,
     const SubDetection *dets,
@@ -56,6 +73,12 @@ int32_t sub_trackmot_update(
     size_t *out_count
 );
 void sub_trackmot_free(SubTrackerHandle *h);
+
+/*
+ * costs covers rows * cols doubles. rows and cols must be <= 4096.
+ * out_row_match covers rows int32 values. out_col_match covers cols int32 values.
+ * The two match buffers must not overlap. All pointers must be aligned.
+ */
 int32_t sub_trackmot_solve_jv(
     const double *costs,
     size_t rows,

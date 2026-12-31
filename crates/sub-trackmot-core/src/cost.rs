@@ -37,6 +37,17 @@ impl Box2D {
         (0.5 * (self.x1 + self.x2), 0.5 * (self.y1 + self.y2))
     }
 
+    /// Return `true` when every edge is finite and the box is not inverted.
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.x1.is_finite()
+            && self.y1.is_finite()
+            && self.x2.is_finite()
+            && self.y2.is_finite()
+            && self.x2 >= self.x1
+            && self.y2 >= self.y1
+    }
+
     /// Construct from `[cx, cy, area, aspect_ratio]`.
     #[inline]
     pub fn from_uysr(cx: f32, cy: f32, s: f32, r: f32) -> Self {
@@ -71,6 +82,23 @@ pub struct Box3D {
     pub sy_m: f32,
     pub sz_m: f32,
     pub yaw_rad: f32,
+}
+
+impl Box3D {
+    /// Return `true` when the center, size, and yaw are finite and sizes are positive.
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.cx_m.is_finite()
+            && self.cy_m.is_finite()
+            && self.cz_m.is_finite()
+            && self.sx_m.is_finite()
+            && self.sy_m.is_finite()
+            && self.sz_m.is_finite()
+            && self.yaw_rad.is_finite()
+            && self.sx_m > 0.0
+            && self.sy_m > 0.0
+            && self.sz_m > 0.0
+    }
 }
 
 /// Intersection-over-Union in `[0.0, 1.0]`.
@@ -168,28 +196,86 @@ pub fn mahalanobis_3d_sq(r: [f64; 3], cov: [[f64; 3]; 3]) -> Result<f64, TrackEr
     Ok(y[0] * y[0] + y[1] * y[1] + y[2] * y[2])
 }
 
+/// Diagonal covariance from the two 3D box sizes (sum of variances).
+#[inline]
+pub fn box3d_pair_cov(a: Box3D, b: Box3D) -> [[f64; 3]; 3] {
+    let vx = (a.sx_m as f64) * (a.sx_m as f64) + (b.sx_m as f64) * (b.sx_m as f64);
+    let vy = (a.sy_m as f64) * (a.sy_m as f64) + (b.sy_m as f64) * (b.sy_m as f64);
+    let vz = (a.sz_m as f64) * (a.sz_m as f64) + (b.sz_m as f64) * (b.sz_m as f64);
+    [[vx, 0.0, 0.0], [0.0, vy, 0.0], [0.0, 0.0, vz]]
+}
+
+/// Pairwise 3D Mahalanobis association cost. Invalid boxes yield `+Inf`.
+pub fn mahalanobis_3d_cost(a: Box3D, b: Box3D) -> f64 {
+    if !a.is_valid() || !b.is_valid() {
+        return f64::INFINITY;
+    }
+    let r = [
+        (a.cx_m as f64) - (b.cx_m as f64),
+        (a.cy_m as f64) - (b.cy_m as f64),
+        (a.cz_m as f64) - (b.cz_m as f64),
+    ];
+    match mahalanobis_3d_sq(r, box3d_pair_cov(a, b)) {
+        Ok(v) if v.is_finite() => v,
+        _ => f64::INFINITY,
+    }
+}
+
+fn require_cost_len(rows: usize, cols: usize, out_costs: &[f64]) -> Result<usize, TrackError> {
+    let need = rows.checked_mul(cols).ok_or(TrackError::LimitExceeded)?;
+    if out_costs.len() < need {
+        return Err(TrackError::OutputTooSmall);
+    }
+    Ok(need)
+}
+
+fn metric_cost_2d(tb: Box2D, db: Box2D, metric: CostMetric) -> Result<f64, TrackError> {
+    match metric {
+        CostMetric::IoU => Ok((1.0 - iou(tb, db)) as f64),
+        CostMetric::GIoU => Ok((0.5 * (1.0 - giou(tb, db))) as f64),
+        CostMetric::DIoU => Ok((0.5 * (1.0 - diou(tb, db))) as f64),
+        CostMetric::Mahalanobis3d => Err(TrackError::InvalidArgument),
+    }
+}
+
 /// Compute scalar `f64` pairwise association cost matrix (`rows = tracks`, `cols = dets`).
 ///
 /// For `IoU`, cost is `1.0 - iou`. For `GIoU`/`DIoU`, cost is `0.5 * (1.0 - metric)` so values
-/// stay in `[0.0, 1.0]`.
+/// stay in `[0.0, 1.0]`. `Mahalanobis3d` is rejected here because this entry point has only 2D
+/// boxes. Use [`compute_cost_matrix_mahalanobis_3d`] for real 3D association.
 pub fn compute_cost_matrix_scalar(
     tracks: &[Box2D],
     dets: &[Box2D],
     metric: CostMetric,
     out_costs: &mut [f64],
-) {
+) -> Result<(), TrackError> {
+    require_cost_len(tracks.len(), dets.len(), out_costs)?;
+    if metric == CostMetric::Mahalanobis3d {
+        return Err(TrackError::InvalidArgument);
+    }
     let cols = dets.len();
     for (r, &tb) in tracks.iter().enumerate() {
         for (c, &db) in dets.iter().enumerate() {
-            let val = match metric {
-                CostMetric::IoU => (1.0 - iou(tb, db)) as f64,
-                CostMetric::GIoU => (0.5 * (1.0 - giou(tb, db))) as f64,
-                CostMetric::DIoU => (0.5 * (1.0 - diou(tb, db))) as f64,
-                CostMetric::Mahalanobis3d => (1.0 - iou(tb, db)) as f64,
-            };
-            out_costs[r * cols + c] = val;
+            out_costs[r * cols + c] = metric_cost_2d(tb, db, metric)?;
         }
     }
+    Ok(())
+}
+
+/// Compute a 3D Mahalanobis cost matrix from metric boxes.
+pub fn compute_cost_matrix_mahalanobis_3d(
+    tracks: &[Box3D],
+    dets: &[Box3D],
+    out_costs: &mut [f64],
+) -> Result<(), TrackError> {
+    require_cost_len(tracks.len(), dets.len(), out_costs)?;
+    let cols = dets.len();
+    for (r, &tb) in tracks.iter().enumerate() {
+        for (c, &db) in dets.iter().enumerate() {
+            out_costs[r * cols + c] = mahalanobis_3d_cost(tb, db);
+        }
+    }
+    Ok(())
 }
 
 /// Compute batched pairwise association cost matrix (bit-exact with scalar mode).
@@ -199,47 +285,6 @@ pub fn compute_cost_matrix_into(
     dets: &[Box2D],
     metric: CostMetric,
     out_costs: &mut [f64],
-) {
-    #[cfg(feature = "simd")]
-    {
-        compute_cost_matrix_simd(tracks, dets, metric, out_costs);
-    }
-    #[cfg(not(feature = "simd"))]
-    {
-        compute_cost_matrix_scalar(tracks, dets, metric, out_costs);
-    }
-}
-
-#[cfg(feature = "simd")]
-fn compute_cost_matrix_simd(
-    tracks: &[Box2D],
-    dets: &[Box2D],
-    metric: CostMetric,
-    out_costs: &mut [f64],
-) {
-    let cols = dets.len();
-    for (r, &tb) in tracks.iter().enumerate() {
-        let row = &mut out_costs[r * cols..(r + 1) * cols];
-        let mut c = 0usize;
-        while c + 4 <= cols {
-            for k in 0..4 {
-                let db = dets[c + k];
-                row[c + k] = match metric {
-                    CostMetric::IoU | CostMetric::Mahalanobis3d => (1.0 - iou(tb, db)) as f64,
-                    CostMetric::GIoU => (0.5 * (1.0 - giou(tb, db))) as f64,
-                    CostMetric::DIoU => (0.5 * (1.0 - diou(tb, db))) as f64,
-                };
-            }
-            c += 4;
-        }
-        while c < cols {
-            let db = dets[c];
-            row[c] = match metric {
-                CostMetric::IoU | CostMetric::Mahalanobis3d => (1.0 - iou(tb, db)) as f64,
-                CostMetric::GIoU => (0.5 * (1.0 - giou(tb, db))) as f64,
-                CostMetric::DIoU => (0.5 * (1.0 - diou(tb, db))) as f64,
-            };
-            c += 1;
-        }
-    }
+) -> Result<(), TrackError> {
+    compute_cost_matrix_scalar(tracks, dets, metric, out_costs)
 }

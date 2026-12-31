@@ -8,8 +8,27 @@ use std::time::Instant;
 use sub_trackmot_core::{
     decode_stm1_frame, encode_stm1_frame, Box2D, CostMetric, Detection, FixedTracker, JvWorkspace,
     RecordKind, StmHeader, TrackSnapshot, TrackState, TrackerConfig, TrackerMode,
-    DET_RECORD_2D_BYTES, HEADER_BYTES, STM1_VERSION, TRACK_RECORD_2D_BYTES, TRAILER_BYTES,
+    DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_PAYLOAD_BYTES, STM1_VERSION, TRACK_RECORD_2D_BYTES,
+    TRAILER_BYTES,
 };
+
+const MAX_STM1_FILE_BYTES: u64 =
+    (HEADER_BYTES as u64) + (MAX_PAYLOAD_BYTES as u64) + (TRAILER_BYTES as u64);
+
+fn read_stm1_file(path: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
+    if meta.len() > MAX_STM1_FILE_BYTES {
+        return Err(format!(
+            "file {path} is {} bytes; STM1 max is {MAX_STM1_FILE_BYTES}",
+            meta.len()
+        ));
+    }
+    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    if raw.len() as u64 > MAX_STM1_FILE_BYTES {
+        return Err(format!("file {path} grew past the STM1 size cap"));
+    }
+    Ok(raw)
+}
 
 fn usage() {
     eprintln!(
@@ -87,8 +106,9 @@ fn cmd_track(args: &[String]) -> Result<(), String> {
             score: 0.85,
             class_id: 1,
         }];
-        last_count = tracker.update(
+        last_count = tracker.update_at(
             &dets,
+            f.saturating_mul(33_333),
             mode == TrackerMode::Mr2Rescored && (f & 1) == 1,
             &mut snaps,
         );
@@ -179,7 +199,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let raw = read_stm1_file(in_path)?;
     let (hdr, _) = decode_stm1_frame(&raw).map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
         println!(
@@ -203,7 +223,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let raw = read_stm1_file(in_path)?;
     let (hdr, _) = decode_stm1_frame(&raw).map_err(|e| e.to_string())?;
     println!("verify OK: {} records", hdr.record_count);
     Ok(())

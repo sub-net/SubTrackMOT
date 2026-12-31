@@ -1,0 +1,468 @@
+use sub_trackmot_core::{
+    compute_cost_matrix_into, compute_cost_matrix_mahalanobis_3d, compute_cost_matrix_scalar,
+    decode_stm1_frame, encode_stm1_frame, Box2D, Box3D, CostMetric, Detection, FixedTracker,
+    JvWorkspace, KalmanBox, RecordKind, StmHeader, TrackError, TrackSnapshot, TrackState,
+    TrackerConfig, TrackerMode, DET_RECORD_2D_BYTES, HEADER_BYTES, MAX_JV_ABS_COST, STM1_VERSION,
+    TRAILER_BYTES,
+};
+
+fn empty_snap() -> TrackSnapshot {
+    TrackSnapshot {
+        track_id: 0,
+        bbox: Box2D::default(),
+        vx_px_s: 0.0,
+        vy_px_s: 0.0,
+        score: 0.0,
+        class_id: 0,
+        age_frames: 0,
+        hits: 0,
+        time_since_update: 0,
+        state: TrackState::Removed,
+    }
+}
+
+fn det_at(x: f32, score: f32) -> Detection {
+    Detection {
+        bbox: Box2D {
+            x1: x,
+            y1: 10.0,
+            x2: x + 20.0,
+            y2: 40.0,
+        },
+        score,
+        class_id: 0,
+    }
+}
+
+fn greedy_cost(costs: &[f64], rows: usize, cols: usize, reject: f64) -> f64 {
+    let mut used = [false; 64];
+    let mut total = 0.0;
+    for r in 0..rows {
+        let mut best = reject;
+        let mut best_c = None;
+        for c in 0..cols {
+            if used[c] {
+                continue;
+            }
+            let v = costs[r * cols + c];
+            if v < best {
+                best = v;
+                best_c = Some(c);
+            }
+        }
+        if let Some(c) = best_c {
+            used[c] = true;
+            total += best;
+        } else {
+            total += reject;
+        }
+    }
+    total
+}
+
+#[test]
+fn jv_workspace_covers_33_and_50_without_greedy_fallback() {
+    let mut ws = JvWorkspace::<64, 64>::new();
+    for n in [33usize, 50, 64] {
+        let mut costs = [0.0f64; 64 * 64];
+        for r in 0..n {
+            for c in 0..n {
+                // Off-diagonal cheaper pattern that greedy mishandles when order is adversarial.
+                costs[r * n + c] = if r == c {
+                    0.40
+                } else {
+                    0.10 + ((r + c) % 7) as f64 * 0.01
+                };
+            }
+        }
+        let mut rm = [-1i32; 64];
+        let mut cm = [-1i32; 64];
+        let jv = ws
+            .solve(&costs[..n * n], n, n, 0.85, &mut rm[..n], &mut cm[..n])
+            .unwrap();
+        let greedy = greedy_cost(&costs[..n * n], n, n, 0.85);
+        assert!(
+            jv <= greedy + 1e-12,
+            "JV cost {jv} worse than greedy {greedy} at n={n}"
+        );
+        if n == 33 {
+            assert!(
+                (jv - greedy).abs() > 1e-9,
+                "33x33 fixture must distinguish JV from greedy"
+            );
+        }
+    }
+}
+
+#[test]
+fn tracker_50_objects_keeps_ids_with_real_jv() {
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut dets = [det_at(0.0, 0.9); 50];
+    for (i, d) in dets.iter_mut().enumerate() {
+        *d = det_at((i as f32) * 30.0, 0.9);
+    }
+    let mut out = [empty_snap(); 64];
+    assert_eq!(tracker.update(&dets, false, &mut out), 50);
+    let mut ids = [0u64; 50];
+    for i in 0..50 {
+        ids[i] = out[i].track_id;
+    }
+    for d in &mut dets {
+        d.bbox.x1 += 1.0;
+        d.bbox.x2 += 1.0;
+    }
+    assert_eq!(tracker.update(&dets, false, &mut out), 50);
+    let mut matched = 0usize;
+    for id in ids {
+        if out.iter().any(|s| s.track_id == id) {
+            matched += 1;
+        }
+    }
+    assert_eq!(matched, 50);
+}
+
+#[test]
+fn mahalanobis_3d_is_not_silent_iou() {
+    let a = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    };
+    let b = Box2D {
+        x1: 1.0,
+        y1: 1.0,
+        x2: 11.0,
+        y2: 11.0,
+    };
+    let mut out = [0.0f64; 1];
+    assert_eq!(
+        compute_cost_matrix_scalar(&[a], &[b], CostMetric::Mahalanobis3d, &mut out),
+        Err(TrackError::InvalidArgument)
+    );
+    assert_eq!(
+        compute_cost_matrix_into(&[a], &[b], CostMetric::Mahalanobis3d, &mut out),
+        Err(TrackError::InvalidArgument)
+    );
+
+    let t3 = [Box3D {
+        cx_m: 0.0,
+        cy_m: 0.0,
+        cz_m: 0.0,
+        sx_m: 1.0,
+        sy_m: 1.0,
+        sz_m: 1.0,
+        yaw_rad: 0.0,
+    }];
+    let d3 = [Box3D {
+        cx_m: 1.0,
+        cy_m: 0.0,
+        cz_m: 0.0,
+        sx_m: 1.0,
+        sy_m: 1.0,
+        sz_m: 1.0,
+        yaw_rad: 0.0,
+    }];
+    compute_cost_matrix_mahalanobis_3d(&t3, &d3, &mut out).unwrap();
+    let iou_cost = (1.0 - sub_trackmot_core::iou(a, b)) as f64;
+    assert!(
+        (out[0] - iou_cost).abs() > 1e-6,
+        "3D Mahalanobis cost must not equal 2D IoU cost"
+    );
+
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        cost_metric: CostMetric::Mahalanobis3d,
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut snaps = [empty_snap(); 8];
+    let d = [det_at(10.0, 0.9)];
+    assert_eq!(tracker.update(&d, false, &mut snaps), 1);
+    let id = snaps[0].track_id;
+    assert_eq!(tracker.update(&d, false, &mut snaps), 2);
+    assert!(
+        snaps[0].track_id != id || snaps[1].track_id != id,
+        "Mahalanobis3d must not keep a 2D IoU match"
+    );
+}
+
+#[test]
+fn nan_inf_and_inverted_boxes_do_not_spawn() {
+    let mut tracker = FixedTracker::<8, 8>::new(TrackerConfig {
+        min_init_hits: 1,
+        init_score_thresh: 0.1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 8];
+    let nan_score = [Detection {
+        bbox: Box2D {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+        },
+        score: f32::NAN,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&nan_score, false, &mut out), 0);
+    let inf_score = [Detection {
+        bbox: Box2D {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+        },
+        score: f32::INFINITY,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&inf_score, false, &mut out), 0);
+    let nan_box = [Detection {
+        bbox: Box2D {
+            x1: f32::NAN,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+        },
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&nan_box, false, &mut out), 0);
+    let inverted = [Detection {
+        bbox: Box2D {
+            x1: 10.0,
+            y1: 10.0,
+            x2: 1.0,
+            y2: 1.0,
+        },
+        score: 0.9,
+        class_id: 0,
+    }];
+    assert_eq!(tracker.update(&inverted, false, &mut out), 0);
+}
+
+#[test]
+fn short_out_costs_returns_error() {
+    let a = [Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 4.0,
+        y2: 4.0,
+    }];
+    let mut short = [0.0f64; 0];
+    assert_eq!(
+        compute_cost_matrix_into(&a, &a, CostMetric::IoU, &mut short),
+        Err(TrackError::OutputTooSmall)
+    );
+}
+
+#[test]
+fn jv_rejects_extreme_finite_costs_and_huge_dims() {
+    let mut ws = JvWorkspace::<4, 4>::new();
+    let mut rm = [-1i32; 4];
+    let mut cm = [-1i32; 4];
+    let costs = [MAX_JV_ABS_COST * 2.0, 0.1, 0.1, 0.1];
+    assert_eq!(
+        ws.solve(&costs, 2, 2, 0.5, &mut rm, &mut cm),
+        Err(TrackError::InvalidArgument)
+    );
+    assert_eq!(
+        ws.solve(&[0.1; 4], 2, 2, MAX_JV_ABS_COST * 2.0, &mut rm, &mut cm),
+        Err(TrackError::InvalidArgument)
+    );
+}
+
+#[test]
+fn ocsort_restores_last_observation_before_virtual_replay() {
+    let mut kf_obs = KalmanBox::init(Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    });
+    let saved = kf_obs;
+    for _ in 0..5 {
+        kf_obs.predict();
+    }
+    let z_prev = Box2D {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 10.0,
+        y2: 10.0,
+    };
+    let z_curr = Box2D {
+        x1: 20.0,
+        y1: 0.0,
+        x2: 30.0,
+        y2: 10.0,
+    };
+    let mut restored = saved;
+    restored.apply_virtual_trajectory(z_prev, z_curr, 6);
+    let mut drifted = kf_obs;
+    drifted.apply_virtual_trajectory(z_prev, z_curr, 6);
+    let (rx, _, _, _) = restored.bbox().to_uysr();
+    let (dx, _, _, _) = drifted.bbox().to_uysr();
+    assert!(
+        (rx - dx).abs() > 1e-3,
+        "replay from a predicted state must differ from replay after restore"
+    );
+
+    let cfg = TrackerConfig {
+        mode: TrackerMode::OcSort,
+        min_init_hits: 1,
+        max_lost_frames: 20,
+        ..TrackerConfig::default()
+    };
+    let mut tracker = FixedTracker::<8, 8>::new(cfg);
+    let mut out = [empty_snap(); 8];
+    for f in 0..4u32 {
+        let d = [det_at(10.0 + f as f32 * 4.0, 0.9)];
+        assert_eq!(tracker.update(&d, false, &mut out), 1);
+    }
+    let id = out[0].track_id;
+    for _ in 0..5 {
+        assert_eq!(tracker.update(&[], false, &mut out), 1);
+    }
+    let d = [det_at(10.0 + 9.0 * 4.0, 0.9)];
+    assert_eq!(tracker.update(&d, false, &mut out), 1);
+    assert_eq!(out[0].track_id, id);
+}
+
+#[test]
+fn velocity_scales_with_timestamp_delta() {
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 4];
+    let mut ts = 0u64;
+    for step in 0..12u32 {
+        let d = [det_at(step as f32 * 3.0, 0.9)];
+        tracker.update_at(&d, ts, false, &mut out);
+        ts += 33_333;
+    }
+    let v_slow = out[0].vx_px_s;
+    let mut tracker_fast = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 1,
+        ..TrackerConfig::default()
+    });
+    ts = 0;
+    for step in 0..12u32 {
+        let d = [det_at(step as f32 * 3.0, 0.9)];
+        tracker_fast.update_at(&d, ts, false, &mut out);
+        ts += 16_666;
+    }
+    let v_fast = out[0].vx_px_s;
+    assert!(
+        v_slow.abs() > 1.0,
+        "vx_px_s={v_slow} should be pixels per second"
+    );
+    assert!(
+        v_fast.abs() > v_slow.abs() * 1.4,
+        "half the frame interval must raise px/s: slow={v_slow} fast={v_fast}"
+    );
+}
+
+#[test]
+fn consecutive_hits_required_for_confirmation() {
+    let mut tracker = FixedTracker::<4, 4>::new(TrackerConfig {
+        min_init_hits: 3,
+        ..TrackerConfig::default()
+    });
+    let mut out = [empty_snap(); 4];
+    let d = [det_at(5.0, 0.9)];
+    tracker.update(&d, false, &mut out);
+    assert_eq!(out[0].state, TrackState::Tentative);
+    tracker.update(&d, false, &mut out);
+    assert_eq!(out[0].state, TrackState::Tentative);
+    tracker.update(&[], false, &mut out);
+    tracker.update(&d, false, &mut out);
+    assert_eq!(
+        out[0].state,
+        TrackState::Tentative,
+        "a miss must reset the consecutive-hit counter"
+    );
+}
+
+#[test]
+fn stm1_rejects_trailing_bytes_reserved_and_invalid_encode() {
+    let hdr = StmHeader {
+        version: STM1_VERSION,
+        mode: TrackerMode::ByteTrack,
+        cost_metric: CostMetric::IoU,
+        flags: 0,
+        frame_index: 1,
+        timestamp_us: 1,
+        img_width_px: 640,
+        img_height_px: 480,
+        record_count: 1,
+        record_kind: RecordKind::Detections,
+        payload_len: DET_RECORD_2D_BYTES as u32,
+    };
+    let mut body = [0u8; DET_RECORD_2D_BYTES];
+    body[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+    body[4..8].copy_from_slice(&2.0f32.to_le_bytes());
+    body[8..12].copy_from_slice(&5.0f32.to_le_bytes());
+    body[12..16].copy_from_slice(&8.0f32.to_le_bytes());
+    body[16..20].copy_from_slice(&0.5f32.to_le_bytes());
+    let mut frame = [0u8; HEADER_BYTES + DET_RECORD_2D_BYTES + TRAILER_BYTES + 1];
+    let n = encode_stm1_frame(&hdr, &body, &mut frame).unwrap();
+    frame[n] = 0xAB;
+    assert_eq!(
+        decode_stm1_frame(&frame[..n + 1]),
+        Err(TrackError::LengthMismatch)
+    );
+
+    let mut reserved = body;
+    reserved[24] = 1;
+    let mut bad = [0u8; HEADER_BYTES + DET_RECORD_2D_BYTES + TRAILER_BYTES];
+    assert_eq!(
+        encode_stm1_frame(&hdr, &reserved, &mut bad),
+        Err(TrackError::NonZeroReserved)
+    );
+
+    let mut inverted = body;
+    inverted[0..4].copy_from_slice(&9.0f32.to_le_bytes());
+    inverted[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+    assert_eq!(
+        encode_stm1_frame(&hdr, &inverted, &mut bad),
+        Err(TrackError::InvalidGeometry)
+    );
+}
+
+#[test]
+fn overlapping_boxes_33_use_jv_assignment() {
+    // 33 tracks vs 33 detections exceeds the old 1024-pair greedy cutoff.
+    let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
+        min_init_hits: 1,
+        match_cost_thresh: 0.95,
+        ..TrackerConfig::default()
+    });
+    let mut dets = [det_at(0.0, 0.95); 33];
+    for (i, d) in dets.iter_mut().enumerate() {
+        let x = (i as f32) * 8.0;
+        *d = Detection {
+            bbox: Box2D {
+                x1: x,
+                y1: 0.0,
+                x2: x + 20.0,
+                y2: 20.0,
+            },
+            score: 0.95,
+            class_id: 0,
+        };
+    }
+    let mut out = [empty_snap(); 64];
+    assert_eq!(tracker.update(&dets, false, &mut out), 33);
+    let first_ids: [u64; 33] = core::array::from_fn(|i| out[i].track_id);
+    for d in &mut dets {
+        d.bbox.x1 += 0.5;
+        d.bbox.x2 += 0.5;
+    }
+    assert_eq!(tracker.update(&dets, false, &mut out), 33);
+    for id in first_ids {
+        assert!(out.iter().any(|s| s.track_id == id));
+    }
+}

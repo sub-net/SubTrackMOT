@@ -7,14 +7,19 @@ use std::ptr;
 use std::slice;
 
 use sub_trackmot_core::{
-    solve_rect_jv, Box2D, CostMetric, Detection, FixedTracker, TrackSnapshot, TrackState,
-    TrackerConfig, TrackerMode,
+    solve_rect_jv, validate_jv_inputs, Box2D, CostMetric, Detection, FixedTracker, TrackSnapshot,
+    TrackState, TrackerConfig, TrackerMode, MAX_JV_DIM,
 };
 
 pub const SUB_TRACKMOT_OK: i32 = 0;
 pub const SUB_TRACKMOT_ERR_NULL: i32 = 1;
 pub const SUB_TRACKMOT_ERR_ARG: i32 = 2;
 pub const SUB_TRACKMOT_ERR_PANIC: i32 = 3;
+
+/// Tracker capacity used by [`SubTrackerHandle`]. Extra detections are ignored.
+pub const SUB_TRACKMOT_MAX_DETS: usize = 128;
+/// Tracker capacity used by [`SubTrackerHandle`]. Extra output slots are ignored.
+pub const SUB_TRACKMOT_MAX_TRACKS: usize = 128;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -30,6 +35,31 @@ fn set_error(msg: &str) {
 
 fn clear_error() {
     set_error("");
+}
+
+fn byte_len_ok<T>(count: usize) -> bool {
+    count
+        .checked_mul(core::mem::size_of::<T>())
+        .is_some_and(|bytes| bytes <= isize::MAX as usize)
+}
+
+fn ptr_aligned<T>(p: *const T) -> bool {
+    (p as usize).is_multiple_of(core::mem::align_of::<T>())
+}
+
+fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let Some(a1) = a0.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b1) = b0.checked_add(b_len) else {
+        return true;
+    };
+    a0 < b1 && b0 < a1
 }
 
 #[repr(C)]
@@ -69,6 +99,10 @@ pub extern "C" fn sub_trackmot_version() -> *const c_char {
     VERSION_CSTR.as_ptr() as *const c_char
 }
 
+/// Return the last error string for this thread.
+///
+/// The pointer stays valid until the next FFI call on the same thread.
+/// The caller must not free it.
 #[no_mangle]
 pub extern "C" fn sub_trackmot_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
@@ -80,6 +114,10 @@ pub extern "C" fn sub_trackmot_new(mode: u8, cost_metric: u8) -> *mut SubTracker
         set_error("invalid mode or cost_metric");
         return ptr::null_mut();
     };
+    if cm == CostMetric::Mahalanobis3d {
+        set_error("Mahalanobis3d requires 3D boxes; 2D tracker rejects this metric");
+        return ptr::null_mut();
+    }
     let cfg = TrackerConfig {
         mode: m,
         cost_metric: cm,
@@ -89,7 +127,14 @@ pub extern "C" fn sub_trackmot_new(mode: u8, cost_metric: u8) -> *mut SubTracker
 }
 
 /// # Safety
-/// Pointer parameters must be valid for the specified counts (`dets` may be NULL when `det_count == 0`).
+///
+/// - `h` must be a live handle from [`sub_trackmot_new`].
+/// - `dets` must be aligned for [`SubDetection`] and cover `min(det_count, 128)` elements
+///   when `det_count > 0`. `det_count * size_of::<SubDetection>()` must be `<= isize::MAX`.
+/// - `out_tracks` must be aligned for [`SubTrack`] and cover `min(max_tracks, 128)` elements
+///   when `max_tracks > 0`.
+/// - `out_count` must be aligned for `usize`.
+/// - Input and output buffers must not overlap.
 #[no_mangle]
 pub unsafe extern "C" fn sub_trackmot_update(
     h: *mut SubTrackerHandle,
@@ -108,12 +153,36 @@ pub unsafe extern "C" fn sub_trackmot_update(
         set_error("null pointer argument");
         return SUB_TRACKMOT_ERR_NULL;
     }
+    if !byte_len_ok::<SubDetection>(det_count)
+        || !byte_len_ok::<SubTrack>(max_tracks)
+        || !ptr_aligned(out_count)
+        || (det_count > 0 && !ptr_aligned(dets))
+        || (max_tracks > 0 && !ptr_aligned(out_tracks))
+    {
+        set_error("unaligned pointer or length exceeds isize::MAX");
+        return SUB_TRACKMOT_ERR_ARG;
+    }
+    let det_n = det_count.min(SUB_TRACKMOT_MAX_DETS);
+    let out_n = max_tracks.min(SUB_TRACKMOT_MAX_TRACKS);
+    let det_bytes = det_n.saturating_mul(core::mem::size_of::<SubDetection>());
+    let out_bytes = out_n.saturating_mul(core::mem::size_of::<SubTrack>());
+    if ranges_overlap(
+        dets as *const u8,
+        det_bytes,
+        out_tracks as *const u8,
+        out_bytes,
+    ) {
+        set_error("detection and track buffers overlap");
+        return SUB_TRACKMOT_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `h` is non-null and the caller guarantees a live handle.
         let handle = unsafe { &mut *h };
-        let det_vec: Vec<Detection> = if det_count == 0 {
+        let det_vec: Vec<Detection> = if det_n == 0 {
             Vec::new()
         } else {
-            let ds = unsafe { slice::from_raw_parts(dets, det_count) };
+            // SAFETY: `dets` is non-null, aligned, and covers `det_n` elements.
+            let ds = unsafe { slice::from_raw_parts(dets, det_n) };
             ds.iter()
                 .map(|d| Detection {
                     bbox: Box2D {
@@ -140,10 +209,11 @@ pub unsafe extern "C" fn sub_trackmot_update(
                 time_since_update: 0,
                 state: TrackState::Removed,
             };
-            max_tracks
+            out_n
         ];
         let n = handle.0.update(&det_vec, low_res_frame != 0, &mut snaps);
         if n > 0 {
+            // SAFETY: `out_tracks` is non-null, aligned, and covers `n <= out_n` elements.
             let out_slice = unsafe { slice::from_raw_parts_mut(out_tracks, n) };
             for (dst, s) in out_slice.iter_mut().zip(&snaps[..n]) {
                 *dst = SubTrack {
@@ -164,6 +234,7 @@ pub unsafe extern "C" fn sub_trackmot_update(
                 };
             }
         }
+        // SAFETY: `out_count` is non-null and aligned.
         unsafe { *out_count = n };
     }));
     match res {
@@ -183,12 +254,20 @@ pub unsafe extern "C" fn sub_trackmot_update(
 #[no_mangle]
 pub unsafe extern "C" fn sub_trackmot_free(h: *mut SubTrackerHandle) {
     if !h.is_null() {
+        // SAFETY: caller guarantees `h` came from `sub_trackmot_new` or is NULL.
         unsafe { drop(Box::from_raw(h)) };
     }
 }
 
 /// # Safety
-/// Buffer pointers must cover `rows * cols`, `rows`, and `cols` elements respectively.
+///
+/// - `costs` must be aligned for `f64` and cover `rows * cols` elements.
+/// - `out_row_match` must be aligned for `i32` and cover `rows` elements.
+/// - `out_col_match` must be aligned for `i32` and cover `cols` elements.
+/// - `out_total_cost` must be aligned for `f64`.
+/// - `out_row_match` and `out_col_match` must not overlap.
+/// - Byte lengths of every buffer must be `<= isize::MAX`.
+/// - `rows` and `cols` must be `<= 4096`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_trackmot_solve_jv(
     costs: *const f64,
@@ -203,6 +282,10 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
         set_error("rows * cols overflow");
         return SUB_TRACKMOT_ERR_ARG;
     };
+    if rows > MAX_JV_DIM || cols > MAX_JV_DIM {
+        set_error("JV dimension exceeds 4096");
+        return SUB_TRACKMOT_ERR_ARG;
+    }
     if out_total_cost.is_null()
         || (len > 0 && costs.is_null())
         || (rows > 0 && out_row_match.is_null())
@@ -211,23 +294,52 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
         set_error("null pointer argument");
         return SUB_TRACKMOT_ERR_NULL;
     }
+    if !byte_len_ok::<f64>(len)
+        || !byte_len_ok::<i32>(rows)
+        || !byte_len_ok::<i32>(cols)
+        || !ptr_aligned(out_total_cost)
+        || (len > 0 && !ptr_aligned(costs))
+        || (rows > 0 && !ptr_aligned(out_row_match))
+        || (cols > 0 && !ptr_aligned(out_col_match))
+    {
+        set_error("unaligned pointer or length exceeds isize::MAX");
+        return SUB_TRACKMOT_ERR_ARG;
+    }
+    let row_bytes = rows.saturating_mul(core::mem::size_of::<i32>());
+    let col_bytes = cols.saturating_mul(core::mem::size_of::<i32>());
+    if ranges_overlap(
+        out_row_match as *const u8,
+        row_bytes,
+        out_col_match as *const u8,
+        col_bytes,
+    ) {
+        set_error("row and column match buffers overlap");
+        return SUB_TRACKMOT_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let c_slice = if len == 0 {
             &[]
         } else {
+            // SAFETY: `costs` is non-null, aligned, and covers `len` elements.
             unsafe { slice::from_raw_parts(costs, len) }
         };
         let rm = if rows == 0 {
             &mut []
         } else {
+            // SAFETY: `out_row_match` is non-null, aligned, covers `rows` elements,
+            // and does not overlap `out_col_match`.
             unsafe { slice::from_raw_parts_mut(out_row_match, rows) }
         };
         let cm = if cols == 0 {
             &mut []
         } else {
+            // SAFETY: `out_col_match` is non-null, aligned, covers `cols` elements,
+            // and does not overlap `out_row_match`.
             unsafe { slice::from_raw_parts_mut(out_col_match, cols) }
         };
+        validate_jv_inputs(c_slice, rows, cols, reject_cost, rm, cm)?;
         let total = solve_rect_jv(c_slice, rows, cols, reject_cost, rm, cm)?;
+        // SAFETY: `out_total_cost` is non-null and aligned.
         unsafe { *out_total_cost = total };
         Ok::<(), sub_trackmot_core::TrackError>(())
     }));
@@ -244,5 +356,56 @@ pub unsafe extern "C" fn sub_trackmot_solve_jv(
             set_error("panic caught in sub_trackmot_solve_jv");
             SUB_TRACKMOT_ERR_PANIC
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_match_buffers_are_rejected() {
+        let costs = [0.2f64, 0.9, 0.8, 0.1, 0.9, 0.9];
+        let mut both = [-1i32; 5];
+        let mut total = 0.0f64;
+        let rc = unsafe {
+            sub_trackmot_solve_jv(
+                costs.as_ptr(),
+                2,
+                3,
+                0.5,
+                both.as_mut_ptr(),
+                both.as_mut_ptr().add(1),
+                &mut total,
+            )
+        };
+        assert_eq!(rc, SUB_TRACKMOT_ERR_ARG);
+    }
+
+    #[test]
+    fn unaligned_cost_pointer_is_rejected() {
+        let mut raw = [0u8; 64];
+        let costs = raw.as_mut_ptr().wrapping_add(1) as *const f64;
+        let mut rm = [-1i32; 2];
+        let mut cm = [-1i32; 3];
+        let mut total = 0.0f64;
+        let rc = unsafe {
+            sub_trackmot_solve_jv(
+                costs,
+                2,
+                3,
+                0.5,
+                rm.as_mut_ptr(),
+                cm.as_mut_ptr(),
+                &mut total,
+            )
+        };
+        assert_eq!(rc, SUB_TRACKMOT_ERR_ARG);
+    }
+
+    #[test]
+    fn mahalanobis_metric_is_rejected_at_new() {
+        let h = sub_trackmot_new(0, 3);
+        assert!(h.is_null());
     }
 }

@@ -3,9 +3,12 @@
 use js_sys::Int32Array;
 use sub_trackmot_core::{
     solve_rect_jv, Box2D, CostMetric, Detection, FixedTracker, TrackSnapshot, TrackState,
-    TrackerConfig, TrackerMode,
+    TrackerConfig, TrackerMode, MAX_JV_DIM,
 };
 use wasm_bindgen::prelude::*;
+
+/// Maximum detections accepted in one WASM update (`128 * 6` floats).
+const MAX_WASM_DETS: usize = 128;
 
 /// Stateful multi-object tracker wrapper for browser WASM execution.
 #[wasm_bindgen]
@@ -20,6 +23,11 @@ impl TrackerWasm {
     pub fn new(mode: u8, cost_metric: u8) -> Result<TrackerWasm, JsValue> {
         let m = TrackerMode::from_u8(mode).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let cm = CostMetric::from_u8(cost_metric).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if cm == CostMetric::Mahalanobis3d {
+            return Err(JsValue::from_str(
+                "Mahalanobis3d requires 3D boxes; 2D tracker rejects this metric",
+            ));
+        }
         Ok(Self {
             inner: FixedTracker::new(TrackerConfig {
                 mode: m,
@@ -31,9 +39,12 @@ impl TrackerWasm {
 
     /// Update tracker from flat detection tuples `[x1, y1, x2, y2, score, class_id, ...]`
     /// and return active tracks as a compact JSON array string.
+    ///
+    /// `ts_us` is the frame timestamp in microseconds. Velocity uses the delta from the
+    /// previous timestamp.
     pub fn update_flat(
         &mut self,
-        _ts_us: f64,
+        ts_us: f64,
         flat_dets: &[f32],
         low_res_frame: bool,
     ) -> Result<String, JsValue> {
@@ -42,8 +53,22 @@ impl TrackerWasm {
                 "flat_dets length must be a multiple of 6",
             ));
         }
-        let mut dets = Vec::with_capacity(flat_dets.len() / 6);
+        let n_dets = flat_dets.len() / 6;
+        if n_dets > MAX_WASM_DETS {
+            return Err(JsValue::from_str("detection count exceeds 128"));
+        }
+        if !ts_us.is_finite() || ts_us < 0.0 {
+            return Err(JsValue::from_str(
+                "timestamp must be a finite non-negative value",
+            ));
+        }
+        let mut dets = Vec::with_capacity(n_dets);
         for c in flat_dets.chunks_exact(6) {
+            if !c[5].is_finite() || c[5] < 0.0 || c[5] > (u32::MAX as f32) {
+                return Err(JsValue::from_str(
+                    "class_id must be a finite non-negative value",
+                ));
+            }
             dets.push(Detection {
                 bbox: Box2D {
                     x1: c[0],
@@ -52,7 +77,7 @@ impl TrackerWasm {
                     y2: c[3],
                 },
                 score: c[4],
-                class_id: c[5].max(0.0) as u32,
+                class_id: c[5] as u32,
             });
         }
         let mut snaps = vec![
@@ -70,15 +95,32 @@ impl TrackerWasm {
             };
             128
         ];
-        let n = self.inner.update(&dets, low_res_frame, &mut snaps);
+        let ts = ts_us as u64;
+        let n = self.inner.update_at(&dets, ts, low_res_frame, &mut snaps);
         let mut out = String::from("[");
         for (i, s) in snaps[..n].iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
+            if !s.bbox.x1.is_finite()
+                || !s.bbox.y1.is_finite()
+                || !s.bbox.x2.is_finite()
+                || !s.bbox.y2.is_finite()
+                || !s.score.is_finite()
+            {
+                return Err(JsValue::from_str("tracker produced a non-finite snapshot"));
+            }
             out.push_str(&format!(
-                "{{\"id\":{},\"x1\":{:.2},\"y1\":{:.2},\"x2\":{:.2},\"y2\":{:.2},\"score\":{:.3},\"state\":{}}}",
-                s.track_id, s.bbox.x1, s.bbox.y1, s.bbox.x2, s.bbox.y2, s.score, s.state as u8
+                "{{\"id\":{},\"x1\":{:.2},\"y1\":{:.2},\"x2\":{:.2},\"y2\":{:.2},\"score\":{:.3},\"vx\":{:.3},\"vy\":{:.3},\"state\":{}}}",
+                s.track_id,
+                s.bbox.x1,
+                s.bbox.y1,
+                s.bbox.x2,
+                s.bbox.y2,
+                s.score,
+                s.vx_px_s,
+                s.vy_px_s,
+                s.state as u8
             ));
         }
         out.push(']');
@@ -96,6 +138,15 @@ pub fn solve_rect_jv_f64(
 ) -> Result<Int32Array, JsValue> {
     let r = rows as usize;
     let c = cols as usize;
+    if r > MAX_JV_DIM || c > MAX_JV_DIM {
+        return Err(JsValue::from_str("JV dimension exceeds 4096"));
+    }
+    let need = r
+        .checked_mul(c)
+        .ok_or_else(|| JsValue::from_str("rows * cols overflow"))?;
+    if costs.len() < need {
+        return Err(JsValue::from_str("cost buffer shorter than rows * cols"));
+    }
     let mut rm = vec![-1i32; r];
     let mut cm = vec![-1i32; c];
     solve_rect_jv(costs, r, c, reject_cost, &mut rm, &mut cm)

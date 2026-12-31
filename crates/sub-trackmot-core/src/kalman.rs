@@ -96,12 +96,26 @@ impl KalmanBox {
                 gain[i] = self.p[i][k] * inv_s;
                 self.x[i] += gain[i] * innov;
             }
-            let row_k = self.p[k];
+            // Joseph form for a scalar measurement H = e_k:
+            // P := A P A^T + r k k^T, with A = I - k e_k^T. Products stay unfused.
+            let r = r_diag[k];
+            let mut ap = [[0.0f64; 7]; 7];
             for i in 0..7 {
                 for j in 0..7 {
-                    self.p[i][j] -= gain[i] * row_k[j];
+                    let prod = gain[i] * self.p[k][j];
+                    ap[i][j] = self.p[i][j] - prod;
                 }
             }
+            let mut next = [[0.0f64; 7]; 7];
+            for i in 0..7 {
+                for j in 0..7 {
+                    let prod = ap[i][k] * gain[j];
+                    let krk = r * gain[i] * gain[j];
+                    next[i][j] = ap[i][j] - prod + krk;
+                }
+            }
+            self.p = next;
+            symmetrize_cov(&mut self.p);
         }
         self.x[2] = self.x[2].max(1.0);
         self.x[3] = self.x[3].max(1e-4);
@@ -110,6 +124,9 @@ impl KalmanBox {
     /// OC-SORT Observation-Centric Online Smoothing (OOS): replay a linear virtual
     /// trajectory from `z_prev` to `z_curr` across `gap` occluded frames to remove
     /// accumulated covariance drift.
+    ///
+    /// The caller must restore the last observed filter state before this call.
+    /// Replay then applies `gap - 1` virtual updates from that restored state.
     pub fn apply_virtual_trajectory(&mut self, z_prev: Box2D, z_curr: Box2D, gap: u16) {
         if gap <= 1 {
             self.update(z_curr);
@@ -129,6 +146,16 @@ impl KalmanBox {
             self.predict();
         }
         self.update(z_curr);
+    }
+}
+
+fn symmetrize_cov(p: &mut [[f64; 7]; 7]) {
+    for i in 0..7 {
+        for j in 0..i {
+            let s = 0.5 * (p[i][j] + p[j][i]);
+            p[i][j] = s;
+            p[j][i] = s;
+        }
     }
 }
 
