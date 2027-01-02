@@ -82,6 +82,16 @@ impl TrackerConfig {
         if self.cost_metric == CostMetric::Mahalanobis3d {
             return Err(TrackError::InvalidArgument);
         }
+        if !self.high_thresh.is_finite()
+            || !self.low_thresh.is_finite()
+            || !self.match_cost_thresh.is_finite()
+            || !self.bytetrax_unified_thresh.is_finite()
+            || !self.init_score_thresh.is_finite()
+            || !self.ocm_weight.is_finite()
+            || self.ocm_weight < 0.0
+        {
+            return Err(TrackError::InvalidArgument);
+        }
         Ok(())
     }
 }
@@ -396,7 +406,9 @@ impl<const MAX_TRACKS: usize, const MAX_DETS: usize> FixedTracker<MAX_TRACKS, MA
                 continue;
             }
             t.consecutive_hits = 0;
-            if t.time_since_update > self.config.max_lost_frames {
+            if t.time_since_update > self.config.max_lost_frames
+                || (self.config.max_lost_frames == u16::MAX && t.time_since_update == u16::MAX)
+            {
                 t.active = false;
                 t.state = TrackState::Removed;
             } else if t.state == TrackState::Confirmed {

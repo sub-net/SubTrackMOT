@@ -110,6 +110,7 @@ pub extern "C" fn sub_trackmot_last_error() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn sub_trackmot_new(mode: u8, cost_metric: u8) -> *mut SubTrackerHandle {
+    clear_error();
     let (Ok(m), Ok(cm)) = (TrackerMode::from_u8(mode), CostMetric::from_u8(cost_metric)) else {
         set_error("invalid mode or cost_metric");
         return ptr::null_mut();

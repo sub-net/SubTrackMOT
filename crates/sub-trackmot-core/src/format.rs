@@ -382,5 +382,8 @@ fn validate_3d_ext(ext: &[u8]) -> Result<(), TrackError> {
             return Err(TrackError::InvalidGeometry);
         }
     }
+    if read_f32(ext, 12) <= 0.0 || read_f32(ext, 16) <= 0.0 || read_f32(ext, 20) <= 0.0 {
+        return Err(TrackError::InvalidGeometry);
+    }
     Ok(())
 }

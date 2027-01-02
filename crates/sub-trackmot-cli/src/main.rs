@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -82,6 +82,53 @@ fn empty_snap() -> TrackSnapshot {
     }
 }
 
+const MAX_TRACK_FRAMES: u64 = 100_000;
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut created = None;
+    for attempt in 0..8u32 {
+        let tmp_path = parent.join(format!(".tmp.{pid}.{nonce}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file {}: {e}", tmp_path.display())),
+        }
+    }
+    let (tmp_path, mut file) =
+        created.ok_or_else(|| format!("create temp file for {path}: too many collisions"))?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write temp file {}: {e}", tmp_path.display()));
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename {} -> {path}: {e}", tmp_path.display()));
+    }
+    Ok(())
+}
+
 fn cmd_track(args: &[String]) -> Result<(), String> {
     let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
     let mode = parse_mode(parse_flag(args, "--mode").unwrap_or("bytetrack"))?;
@@ -89,6 +136,9 @@ fn cmd_track(args: &[String]) -> Result<(), String> {
         .unwrap_or("30")
         .parse()
         .map_err(|_| "invalid --frames")?;
+    if frames > MAX_TRACK_FRAMES {
+        return Err(format!("--frames {frames} exceeds max {MAX_TRACK_FRAMES}"));
+    }
     let mut tracker = FixedTracker::<64, 64>::new(TrackerConfig {
         mode,
         ..TrackerConfig::default()
@@ -139,7 +189,7 @@ fn cmd_track(args: &[String]) -> Result<(), String> {
         cost_metric: CostMetric::IoU,
         flags: 0,
         frame_index: frames.saturating_sub(1),
-        timestamp_us: frames * 33_333,
+        timestamp_us: frames.saturating_mul(33_333),
         img_width_px: 1920,
         img_height_px: 1080,
         record_count: last_count as u32,
@@ -148,7 +198,7 @@ fn cmd_track(args: &[String]) -> Result<(), String> {
     };
     let mut frame = vec![0u8; HEADER_BYTES + body_len + TRAILER_BYTES];
     encode_stm1_frame(&hdr, &body, &mut frame).map_err(|e| e.to_string())?;
-    fs::write(out_path, &frame).map_err(|e| format!("write {out_path}: {e}"))?;
+    write_atomic(out_path, &frame)?;
     println!(
         "wrote STM1 frame ({last_count} tracks, {} bytes)",
         frame.len()
